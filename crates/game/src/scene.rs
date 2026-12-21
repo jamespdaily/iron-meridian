@@ -160,8 +160,10 @@ mod tests {
                     position: [x, 0.0, 0.0],
                     size: 1.0,
                     owner: 0,
+                    health: 1.0,
                 })
                 .collect(),
+            shots: Vec::new(),
         }
     }
 

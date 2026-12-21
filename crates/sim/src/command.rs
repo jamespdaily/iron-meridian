@@ -16,10 +16,15 @@ pub struct Command {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Order {
-    /// Move the units to `target` in a square formation, then hold there.
+    /// Move the units to `target` in a square formation, then hold there,
+    /// ignoring enemies on the way.
     MoveTo { units: Vec<Entity>, target: FVec2 },
-    /// Halt where they stand.
+    /// Halt where they stand, dropping any target.
     Stop { units: Vec<Entity> },
+    /// Chase and shoot one enemy unit until it dies.
+    Attack { units: Vec<Entity>, target: Entity },
+    /// Move like `MoveTo`, but fight any enemy met on the way, then carry on.
+    AttackMove { units: Vec<Entity>, target: FVec2 },
 }
 
 /// Commands waiting for the tick they are due on, in issue order.

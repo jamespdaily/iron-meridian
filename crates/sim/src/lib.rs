@@ -9,14 +9,19 @@
 //! conversions in snapshots), no hash-map iteration, no clocks, no threads,
 //! and one random generator, owned by the world.
 
+pub mod ai;
 mod command;
+mod grid;
 pub mod nav;
 mod terrain;
 mod world;
 
 pub use command::{Command, CommandSchedule, Order, PlayerId};
 pub use terrain::Terrain;
-pub use world::{Mover, PLAYERS, SimConfig, Snapshot, UnitView, World};
+pub use world::{
+    ACQUIRE_RANGE, COOLDOWN, DAMAGE, MAX_HEALTH, Mover, PLAYERS, Shot, SimConfig, Snapshot, Soldier, Stance, UnitView,
+    WEAPON_RANGE, World,
+};
 
 use im_core::Fixed;
 

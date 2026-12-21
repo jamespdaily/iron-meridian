@@ -27,6 +27,16 @@ fn order(world: &mut World, player: PlayerId, order: Order) {
     world.step(&[Command { player, order }]);
 }
 
+/// Marches player 1's army into the far south-east corner and waits until it
+/// has stopped, so tests of movement don't turn into fights.
+fn clear_enemy(world: &mut World) {
+    let enemy = units_of(world, 1);
+    order(world, 1, Order::MoveTo { units: enemy.clone(), target: FVec2::from_ints(60, 4) });
+    while enemy.iter().any(|e| world.mover(*e).unwrap().moving) {
+        world.step(&[]);
+    }
+}
+
 /// Steps `ticks` times, checking after each that no unit stands on a blocked cell.
 fn run(world: &mut World, ticks: u32) {
     for _ in 0..ticks {
@@ -67,6 +77,7 @@ fn a_unit_sent_onto_a_sealed_plateau_goes_to_the_nearest_reachable_spot() {
     let ring =
         |i: u32, j: u32| (10..=22).contains(&i) && (10..=22).contains(&j) && (i.abs_diff(16).max(j.abs_diff(16)) == 6);
     let mut world = World::with_terrain(&config(1), terrain(ring));
+    clear_enemy(&mut world);
     let unit = units_of(&world, 0)[0];
     order(&mut world, 0, Order::MoveTo { units: vec![unit], target: FVec2::from_ints(32, 32) });
     run(&mut world, 600);
@@ -147,9 +158,8 @@ fn a_group_marches_at_its_slowest_members_pace() {
 
 #[test]
 fn a_unit_whose_spot_is_taken_stops_close_by() {
-    let mut world = World::with_terrain(&config(1), terrain(|_, _| false));
-    let mine = units_of(&world, 0)[0];
-    let squatter = units_of(&world, 1)[0];
+    let mut world = World::with_terrain(&config(2), terrain(|_, _| false));
+    let [mine, squatter] = units_of(&world, 0)[..] else { panic!() };
     let spot = world.position(squatter).unwrap();
     order(&mut world, 0, Order::MoveTo { units: vec![mine], target: spot });
     run(&mut world, 400);
@@ -161,6 +171,7 @@ fn a_unit_whose_spot_is_taken_stops_close_by() {
 fn formation_slots_behind_a_cliff_are_pulled_in() {
     // A cliff along y = 40 m east of x = 30 m; the target sits just north of it.
     let mut world = World::with_terrain(&config(16), terrain(|i, j| j == 20 && i >= 15));
+    clear_enemy(&mut world);
     let squad = units_of(&world, 0);
     let target = FVec2::from_ints(44, 36);
     order(&mut world, 0, Order::MoveTo { units: squad.clone(), target });
