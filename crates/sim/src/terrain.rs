@@ -15,6 +15,13 @@ const OCTAVES: [Octave; 3] = [
     Octave { wavelength: 16, amplitude: Fixed::from_ratio(3, 4) },
 ];
 
+/// Height between terrace levels. Terracing turns steep hillsides into cliffs
+/// with ramps where the ground is gentler, which gives pathfinding something to
+/// route around.
+const TERRACE_STEP: Fixed = Fixed::from_int(6);
+/// Fraction of each terrace step spent climbing; the rest is flat shelf.
+const TERRACE_RISE: Fixed = Fixed::from_ratio(1, 3);
+
 /// Heights on a square grid of `cells × cells` cells, stored at the
 /// `(cells + 1)²` grid corners in row-major order (`y` rows of `x`).
 #[derive(Clone, Debug)]
@@ -25,6 +32,12 @@ pub struct Terrain {
 }
 
 impl Terrain {
+    /// A terrain with the given corner heights, row-major, `(cells + 1)²` of them.
+    pub fn from_heights(cells: u32, cell_size: Fixed, heights: Vec<Fixed>) -> Terrain {
+        assert_eq!(heights.len(), ((cells + 1) * (cells + 1)) as usize, "one height per grid corner");
+        Terrain { cells, cell_size, heights }
+    }
+
     pub fn generate(seed: u64, cells: u32, cell_size: Fixed) -> Terrain {
         assert!(cells > 0, "terrain needs at least one cell");
         let side = cells + 1;
@@ -36,7 +49,7 @@ impl Terrain {
                     let w = Fixed::from_int(oct.wavelength);
                     acc + oct.amplitude * value_noise(seed.wrapping_add(o as u64), p.x / w, p.y / w)
                 });
-                heights.push(h);
+                heights.push(terrace(h));
             }
         }
         Terrain { cells, cell_size, heights }
@@ -81,6 +94,15 @@ impl Terrain {
     }
 }
 
+/// Squeezes each `TERRACE_STEP` of height into a shelf and a steep rise.
+fn terrace(h: Fixed) -> Fixed {
+    let level = h / TERRACE_STEP;
+    let base = Fixed::from_int(level.floor_int() as i32);
+    let start = Fixed::ONE - TERRACE_RISE;
+    let rise = ((level.fract() - start) / TERRACE_RISE).clamp(Fixed::ZERO, Fixed::ONE).smoothstep();
+    (base + rise) * TERRACE_STEP
+}
+
 /// Smoothly interpolated random values on an integer lattice, in `[-1, 1)`.
 fn value_noise(seed: u64, x: Fixed, y: Fixed) -> Fixed {
     let (ix, iy) = (x.floor_int(), y.floor_int());
@@ -104,6 +126,22 @@ fn lattice(seed: u64, ix: i64, iy: i64) -> Fixed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terracing_keeps_levels_and_is_monotonic() {
+        for level in -3..4 {
+            let h = TERRACE_STEP * Fixed::from_int(level);
+            assert_eq!(terrace(h), h, "level {level}");
+            // The lower part of a step is flat shelf.
+            assert_eq!(terrace(h + TERRACE_STEP * Fixed::from_ratio(1, 2)), h);
+        }
+        let mut last = terrace(Fixed::from_int(-20));
+        for i in -200..200 {
+            let next = terrace(Fixed::from_ratio(i, 10));
+            assert!(next >= last, "terrace must not fall as height rises");
+            last = next;
+        }
+    }
 
     fn small() -> Terrain {
         Terrain::generate(99, 32, Fixed::from_int(2))
@@ -143,7 +181,8 @@ mod tests {
 
     #[test]
     fn heights_stay_within_the_octave_amplitudes() {
-        let limit: Fixed = OCTAVES.iter().fold(Fixed::ZERO, |a, o| a + o.amplitude);
+        // Terracing can lift a height by up to one step.
+        let limit: Fixed = OCTAVES.iter().fold(TERRACE_STEP, |a, o| a + o.amplitude);
         let t = Terrain::generate(5, 64, Fixed::from_int(4));
         assert!(t.heights().iter().all(|h| h.abs() <= limit));
         assert!(t.heights().iter().any(|h| *h != t.heights()[0]), "terrain is not flat");

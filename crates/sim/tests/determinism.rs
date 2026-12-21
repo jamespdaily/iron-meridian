@@ -53,9 +53,11 @@ fn a_different_seed_gives_a_different_world() {
 fn a_different_command_changes_the_hash() {
     let mut a = World::new(&config(7));
     let mut b = World::new(&config(7));
-    let unit = units_of(&a, 0)[0];
-    a.step(&[order(0, Order::MoveTo { units: vec![unit], target: FVec2::from_ints(10, 10) })]);
-    b.step(&[order(0, Order::MoveTo { units: vec![unit], target: FVec2::from_ints(10, 11) })]);
+    let army = units_of(&a, 0);
+    // Spots the army stands on, so neither order is redirected to the same reachable place.
+    let (here, there) = (a.position(army[1]).unwrap(), a.position(army[2]).unwrap());
+    a.step(&[order(0, Order::MoveTo { units: vec![army[0]], target: here })]);
+    b.step(&[order(0, Order::MoveTo { units: vec![army[0]], target: there })]);
     assert_ne!(a.state_hash(), b.state_hash());
 }
 
@@ -68,7 +70,7 @@ fn golden_hash_is_identical_on_every_platform() {
     let hashes = run(42, 240);
     assert_eq!(*hashes.last().unwrap(), GOLDEN_HASH_SEED_42_TICK_240, "got {:#018x}", hashes.last().unwrap());
 }
-const GOLDEN_HASH_SEED_42_TICK_240: u64 = 0xfa93_6281_0039_454d;
+const GOLDEN_HASH_SEED_42_TICK_240: u64 = 0x3917_0459_8777_0386;
 
 #[test]
 fn armies_start_on_opposite_halves_and_stand_still() {
@@ -101,8 +103,16 @@ fn ordered_units_arrive_and_hold_in_formation() {
         let pos = world.position(*e).unwrap();
         let mover = world.mover(*e).unwrap();
         assert!(!mover.moving);
-        assert_eq!(pos, mover.target, "unit arrived exactly");
-        assert!((pos - target).length() <= Fixed::from_int(3), "unit is in the formation around the target");
+        // Squad mates still arriving can shoulder a unit off its slot, by less than the separation distance.
+        assert!(
+            (pos - mover.target).length() < Fixed::from_ratio(7, 5),
+            "{pos:?} is far from its slot {:?}",
+            mover.target
+        );
+        assert!((pos - target).length() <= Fixed::from_int(4), "unit is in the formation around the target");
+        for other in squad.iter().filter(|o| *o != e) {
+            assert!((world.position(*other).unwrap() - pos).length() > Fixed::ONE, "squad mates are not stacked");
+        }
     }
 }
 
@@ -139,8 +149,11 @@ fn stop_halts_units_where_they_stand() {
     for _ in 0..20 {
         world.step(&[]);
     }
-    let later: Vec<FVec2> = squad.iter().map(|e| world.position(*e).unwrap()).collect();
-    assert_eq!(stopped, later);
+    for (e, before) in squad.iter().zip(&stopped) {
+        assert!(!world.mover(*e).unwrap().moving);
+        // Separation may nudge a unit that stopped too close to another, but no further than that.
+        assert!((world.position(*e).unwrap() - *before).length() < Fixed::from_ratio(7, 5));
+    }
 }
 
 #[test]

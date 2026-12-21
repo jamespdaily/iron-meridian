@@ -57,6 +57,7 @@ interpolation, UI build, command recording and the wait for the GPU.
 ```sh
 cargo test --workspace                        # everything that needs no GPU
 cargo test --workspace -- --include-ignored   # also renders real frames through Vulkan
+cargo run --release -p im-sim --example ticktime   # simulation cost with both armies marching
 ```
 
 CI runs the GPU tests on Mesa's software Vulkan driver with validation on, uploads a screenshot,

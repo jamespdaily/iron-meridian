@@ -10,6 +10,7 @@
 //! and one random generator, owned by the world.
 
 mod command;
+pub mod nav;
 mod terrain;
 mod world;
 
