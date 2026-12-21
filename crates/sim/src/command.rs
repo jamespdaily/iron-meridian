@@ -1,0 +1,57 @@
+//! Orders. Player input, AI and the network all produce the same commands.
+
+use im_core::FVec2;
+use im_ecs::Entity;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Move the units to `target` in a square formation, then hold there.
+    MoveTo { units: Vec<Entity>, target: FVec2 },
+    /// Let the units roam the map on their own.
+    Wander { units: Vec<Entity> },
+}
+
+/// Commands waiting for the tick they are due on, in issue order.
+#[derive(Clone, Debug, Default)]
+pub struct CommandSchedule {
+    by_tick: BTreeMap<u64, Vec<Command>>,
+}
+
+impl CommandSchedule {
+    pub fn new() -> CommandSchedule {
+        CommandSchedule::default()
+    }
+
+    pub fn schedule(&mut self, tick: u64, command: Command) {
+        self.by_tick.entry(tick).or_default().push(command);
+    }
+
+    /// Removes and returns the commands due on `tick`.
+    pub fn take(&mut self, tick: u64) -> Vec<Command> {
+        self.by_tick.remove(&tick).unwrap_or_default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_tick.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_come_out_on_their_tick_in_issue_order() {
+        let mut s = CommandSchedule::new();
+        let a = Command::Wander { units: vec![] };
+        let b = Command::MoveTo { units: vec![], target: FVec2::ZERO };
+        s.schedule(5, a.clone());
+        s.schedule(3, b.clone());
+        s.schedule(5, b.clone());
+        assert_eq!(s.take(4), vec![]);
+        assert_eq!(s.take(3), vec![b.clone()]);
+        assert_eq!(s.take(5), vec![a, b]);
+        assert!(s.is_empty());
+    }
+}

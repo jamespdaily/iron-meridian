@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/ecs", "crates/sim", "crates/render", "crates/game"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "UNLICENSED"
+publish = false
+
+[workspace.dependencies]
+im-core = { path = "crates/core" }
+im-ecs = { path = "crates/ecs" }
+im-sim = { path = "crates/sim" }
+im-render = { path = "crates/render" }
+anyhow = "1"
+ash = "0.38"
+ash-window = "0.13"
+bytemuck = { version = "1", features = ["derive"] }
+glam = { version = "0.34", features = ["bytemuck"] }
+gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
+log = "0.4"
+env_logger = "0.11"
+naga = { version = "31", features = ["wgsl-in", "spv-out"] }
+png = "0.18"
+raw-window-handle = "0.6"
+winit = "0.30"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

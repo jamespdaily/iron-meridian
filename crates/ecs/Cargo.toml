@@ -1,0 +1,10 @@
+[package]
+name = "im-ecs"
+description = "Entity ids and component storage with deterministic iteration order"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

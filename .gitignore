@@ -3,3 +3,5 @@
 *.pdb
 /cooked
 .DS_Store
+/screenshots
+*.png

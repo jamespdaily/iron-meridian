@@ -1,0 +1,32 @@
+[package]
+name = "iron-meridian"
+description = "The game client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "im_game"
+path = "src/lib.rs"
+
+[[bin]]
+name = "iron-meridian"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+env_logger.workspace = true
+glam.workspace = true
+im-core.workspace = true
+im-render.workspace = true
+im-sim.workspace = true
+log.workspace = true
+png.workspace = true
+winit.workspace = true
+
+[dev-dependencies]
+im-ecs.workspace = true
+
+[lints]
+workspace = true
