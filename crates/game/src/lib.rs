@@ -1,4 +1,6 @@
 //! The game client: camera, input and presentation around the simulation.
 
 pub mod camera;
+pub mod clock;
+pub mod debug_ui;
 pub mod scene;

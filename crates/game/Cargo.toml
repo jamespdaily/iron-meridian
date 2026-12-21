@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+egui-winit.workspace = true
 env_logger.workspace = true
 glam.workspace = true
 im-core.workspace = true
@@ -23,7 +24,13 @@ im-render.workspace = true
 im-sim.workspace = true
 log.workspace = true
 png.workspace = true
+profiling.workspace = true
+tracy-client = { workspace = true, optional = true }
 winit.workspace = true
+
+[features]
+# Stream timing to the Tracy profiler: cargo run --release --features profile
+profile = ["profiling/profile-with-tracy", "dep:tracy-client"]
 
 [dev-dependencies]
 im-ecs.workspace = true

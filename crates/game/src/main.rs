@@ -1,12 +1,14 @@
 //! Iron Meridian.
 //!
 //! Usage:
-//!   iron-meridian [--seed N] [--units N] [--no-vsync] [--size WxH]
-//!   iron-meridian --screenshot out.png [--ticks N] [--seed N] [--units N] [--size WxH]
+//!   iron-meridian [--seed N] [--units N] [--no-vsync] [--size WxH] [--debug-ui]
+//!   iron-meridian --screenshot out.png [--ticks N] [--debug-ui] [--seed N] [--units N] [--size WxH]
 //!
 //! Controls: WASD / arrows / screen edges pan, Q/E or middle-drag rotate,
 //! mouse wheel zooms, right-click sends every unit to that spot, Space sets
-//! them wandering again, Esc quits.
+//! them wandering again, F1 toggles the debug panel, Esc quits.
+//!
+//! Build with `--features profile` to stream timings to the Tracy profiler.
 
 mod app;
 
@@ -21,10 +23,19 @@ pub struct Options {
     pub vsync: bool,
     pub screenshot: Option<PathBuf>,
     pub ticks: u64,
+    /// Start with the debug panel open.
+    pub debug_ui: bool,
 }
 
 fn parse_args() -> Result<Options> {
-    let mut o = Options { sim: SimConfig::default(), size: (1600, 900), vsync: true, screenshot: None, ticks: 100 };
+    let mut o = Options {
+        sim: SimConfig::default(),
+        size: (1600, 900),
+        vsync: true,
+        screenshot: None,
+        ticks: 100,
+        debug_ui: false,
+    };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
@@ -32,6 +43,7 @@ fn parse_args() -> Result<Options> {
             "--seed" => o.sim.seed = value()?.parse()?,
             "--units" => o.sim.unit_count = value()?.parse()?,
             "--no-vsync" => o.vsync = false,
+            "--debug-ui" => o.debug_ui = true,
             "--screenshot" => o.screenshot = Some(value()?.into()),
             "--ticks" => o.ticks = value()?.parse()?,
             "--size" => {
@@ -60,6 +72,9 @@ fn parse_args() -> Result<Options> {
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    #[cfg(feature = "profile")]
+    tracy_client::Client::start();
+    profiling::register_thread!("main");
     let options = parse_args()?;
     match options.screenshot.clone() {
         Some(path) => app::screenshot(&options, &path),

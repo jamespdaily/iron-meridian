@@ -4,10 +4,12 @@ use crate::Options;
 use anyhow::{Context, Result};
 use glam::{Vec2, Vec3};
 use im_game::camera::RtsCamera;
+use im_game::clock::SimClock;
+use im_game::debug_ui::{DebugAction, DebugInfo, DebugPanel, HISTORY};
 use im_game::scene::{TerrainView, interpolate};
-use im_render::{Renderer, SceneView, Target, UnitInstance};
-use im_sim::{Command, CommandSchedule, INPUT_DELAY_TICKS, Snapshot, TICK_RATE, World};
-use std::collections::HashSet;
+use im_render::{Renderer, SceneView, Target, UiFrame, UnitInstance, egui};
+use im_sim::{Command, CommandSchedule, INPUT_DELAY_TICKS, Snapshot, World};
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -18,9 +20,6 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Window, WindowId};
 
-const TICK: Duration = Duration::from_nanos(1_000_000_000 / TICK_RATE as u64);
-/// Most ticks run per frame; past this the game slows down rather than spiralling.
-const MAX_TICKS_PER_FRAME: u32 = 8;
 const SUN: Vec3 = Vec3::new(0.7, 0.42, 0.45);
 const FOG_DENSITY: f32 = 0.0016;
 const EDGE_SCROLL_PIXELS: f64 = 6.0;
@@ -30,26 +29,50 @@ const ROTATE_RATE: f32 = 1.8;
 struct Game {
     world: World,
     schedule: CommandSchedule,
+    clock: SimClock,
     terrain: TerrainView,
     camera: RtsCamera,
     prev: Snapshot,
     cur: Snapshot,
     instances: Vec<UnitInstance>,
+    panel: DebugPanel,
+    /// Milliseconds per frame, most recent last.
+    frame_times: VecDeque<f32>,
+    /// Mean simulation tick time over the last stats window, in milliseconds.
+    tick_ms: f32,
+    fps: f32,
 }
 
 impl Game {
     fn new(options: &Options) -> Game {
         let world = World::new(&options.sim);
         let terrain = TerrainView::new(world.terrain());
-        let size = terrain.size();
-        let mut camera = RtsCamera::new((Vec2::ZERO, Vec2::splat(size)));
-        camera.focus_height = terrain.height_at(camera.focus);
         let mut cur = Snapshot::default();
         world.snapshot(&mut cur);
-        Game { world, schedule: CommandSchedule::new(), terrain, camera, prev: cur.clone(), cur, instances: Vec::new() }
+        let mut game = Game {
+            camera: RtsCamera::new((Vec2::ZERO, Vec2::splat(terrain.size()))),
+            world,
+            schedule: CommandSchedule::new(),
+            clock: SimClock::new(),
+            terrain,
+            prev: cur.clone(),
+            cur,
+            instances: Vec::new(),
+            panel: DebugPanel::new(options.debug_ui),
+            frame_times: VecDeque::with_capacity(HISTORY),
+            tick_ms: 0.0,
+            fps: 0.0,
+        };
+        game.reset_camera();
+        game
+    }
+
+    fn reset_camera(&mut self) {
+        self.camera = RtsCamera::new((Vec2::ZERO, Vec2::splat(self.terrain.size())));
     }
 
     fn step(&mut self) {
+        profiling::scope!("sim tick");
         let due = self.schedule.take(self.world.tick());
         self.world.step(&due);
         std::mem::swap(&mut self.prev, &mut self.cur);
@@ -60,9 +83,10 @@ impl Game {
         self.schedule.schedule(self.world.tick() + INPUT_DELAY_TICKS, command);
     }
 
-    fn view(&mut self, aspect: f32, alpha: f32) -> SceneView {
+    fn view(&mut self, aspect: f32) -> SceneView {
+        profiling::scope!("interpolate");
         self.camera.focus_height = self.terrain.height_at(self.camera.focus);
-        interpolate(&self.prev, &self.cur, alpha, &mut self.instances);
+        interpolate(&self.prev, &self.cur, self.clock.alpha(), &mut self.instances);
         SceneView {
             view_proj: self.camera.view_proj(aspect),
             camera_position: self.camera.eye(),
@@ -70,6 +94,55 @@ impl Game {
             fog_density: FOG_DENSITY,
         }
     }
+
+    /// Builds the debug UI and applies what it asks for.
+    fn ui(&mut self, ctx: &egui::Context, input: egui::RawInput, renderer: &Renderer) -> egui::FullOutput {
+        profiling::scope!("ui");
+        let (width, height) = renderer.extent();
+        let times: Vec<f32> = self.frame_times.iter().copied().collect();
+        // Hashing the world costs a little, so only while someone can see it.
+        let state_hash = if self.panel.open { self.world.state_hash() } else { 0 };
+        let info = DebugInfo {
+            fps: self.fps,
+            frame_times: &times,
+            tick_ms: self.tick_ms,
+            tick: self.world.tick(),
+            units: self.cur.units.len(),
+            state_hash,
+            gpu: renderer.gpu_name(),
+            validation_errors: renderer.validation_enabled().then(|| renderer.validation_errors()),
+            resolution: (width, height),
+        };
+        let mut actions = Vec::new();
+        let output = ctx.run_ui(input, |root| {
+            actions = self.panel.show(root.ctx(), &info, &self.clock, &self.camera);
+        });
+        for action in actions {
+            match action {
+                DebugAction::TogglePause => self.clock.paused = !self.clock.paused,
+                DebugAction::Step => self.clock.step_once(),
+                DebugAction::SetSpeed(s) => self.clock.speed = s,
+                DebugAction::ResetCamera => self.reset_camera(),
+            }
+        }
+        output
+    }
+}
+
+/// Draws one frame, with the UI from `output` on top.
+fn draw(renderer: &mut Renderer, game: &mut Game, ctx: &egui::Context, mut output: egui::FullOutput) -> Result<()> {
+    let (width, height) = renderer.extent();
+    let view = game.view(width as f32 / height as f32);
+    let primitives = {
+        profiling::scope!("tessellate");
+        ctx.tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point)
+    };
+    let ui = UiFrame {
+        primitives: &primitives,
+        textures_delta: &mut output.textures_delta,
+        pixels_per_point: output.pixels_per_point,
+    };
+    renderer.render(&view, &game.instances, Some(ui))
 }
 
 /// Runs `options.ticks` ticks, renders one frame offscreen and writes it as a PNG.
@@ -80,9 +153,24 @@ pub fn screenshot(options: &Options, path: &Path) -> Result<()> {
     }
     let mut renderer = Renderer::new(Target::Offscreen { size: options.size }, &game.terrain.mesh())?;
     log::info!("rendering on {}", renderer.gpu_name());
-    let aspect = options.size.0 as f32 / options.size.1 as f32;
-    let view = game.view(aspect, 1.0);
-    renderer.render(&view, &game.instances)?;
+    let ctx = egui::Context::default();
+    // No clock drives a screenshot, so skip egui's fade-in animations.
+    ctx.global_style_mut(|style| style.animation_time = 0.0);
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(options.size.0 as f32, options.size.1 as f32),
+        )),
+        ..Default::default()
+    };
+    // egui lays windows out on the first pass and draws them sized on the second.
+    // Texture uploads from both passes are kept, in order.
+    let mut first = game.ui(&ctx, input.clone(), &renderer);
+    let mut output = game.ui(&ctx, input, &renderer);
+    let mut deltas = std::mem::take(&mut first.textures_delta);
+    deltas.append(std::mem::take(&mut output.textures_delta));
+    output.textures_delta = deltas;
+    draw(&mut renderer, &mut game, &ctx, output)?;
     let pixels = renderer.read_pixels()?;
     let errors = renderer.validation_errors();
     write_png(path, options.size, &pixels)?;
@@ -125,12 +213,12 @@ struct App {
 struct Running {
     // Fields drop in order: the renderer's surface must go before its window.
     renderer: Renderer,
+    egui_state: egui_winit::State,
     window: Window,
     keys: HashSet<KeyCode>,
     cursor: Option<PhysicalPosition<f64>>,
     rotating_from: Option<f64>,
     last_frame: Instant,
-    accumulator: Duration,
     stats: Stats,
 }
 
@@ -159,41 +247,48 @@ impl App {
             &self.game.terrain.mesh(),
         )?;
         log::info!("rendering on {}", renderer.gpu_name());
+        let ctx = egui::Context::default();
+        let egui_state = egui_winit::State::new(
+            ctx,
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
         self.running = Some(Running {
             renderer,
+            egui_state,
             window,
             keys: HashSet::new(),
             cursor: None,
             rotating_from: None,
             last_frame: Instant::now(),
-            accumulator: Duration::ZERO,
             stats: Stats::default(),
         });
         Ok(())
     }
 
     fn frame(&mut self) -> Result<()> {
+        profiling::scope!("frame");
         let Some(r) = self.running.as_mut() else { return Ok(()) };
         let game = &mut self.game;
         let now = Instant::now();
         let dt = (now - r.last_frame).min(Duration::from_millis(250));
         r.last_frame = now;
 
-        game.camera.pan(pan_input(r), dt.as_secs_f32());
-        let turn = key(r, KeyCode::KeyE) - key(r, KeyCode::KeyQ);
-        game.camera.rotate(turn * ROTATE_RATE * dt.as_secs_f32());
+        let ctx = r.egui_state.egui_ctx().clone();
+        if !ctx.egui_wants_keyboard_input() {
+            game.camera.pan(pan_input(r), dt.as_secs_f32());
+            let turn = key(r, KeyCode::KeyE) - key(r, KeyCode::KeyQ);
+            game.camera.rotate(turn * ROTATE_RATE * dt.as_secs_f32());
+        }
 
-        r.accumulator += dt;
-        let mut ticks = 0;
-        while r.accumulator >= TICK && ticks < MAX_TICKS_PER_FRAME {
+        let ticks = game.clock.advance(dt);
+        for _ in 0..ticks {
             let started = Instant::now();
             game.step();
             r.stats.tick_time += started.elapsed();
-            r.accumulator -= TICK;
-            ticks += 1;
-        }
-        if ticks == MAX_TICKS_PER_FRAME {
-            r.accumulator = r.accumulator.min(TICK);
         }
         r.stats.ticks += ticks;
 
@@ -201,20 +296,30 @@ impl App {
         if size.width == 0 || size.height == 0 {
             return Ok(());
         }
-        let alpha = r.accumulator.as_secs_f32() / TICK.as_secs_f32();
-        let view = game.view(size.width as f32 / size.height as f32, alpha);
-        r.renderer.render(&view, &game.instances)?;
+        let input = r.egui_state.take_egui_input(&r.window);
+        let mut output = game.ui(&ctx, input, &r.renderer);
+        r.egui_state.handle_platform_output(&r.window, std::mem::take(&mut output.platform_output));
+        draw(&mut r.renderer, game, &ctx, output)?;
+        profiling::finish_frame!();
 
+        if game.frame_times.len() == HISTORY {
+            game.frame_times.pop_front();
+        }
+        game.frame_times.push_back(dt.as_secs_f32() * 1e3);
         r.stats.frames += 1;
         let since = *r.stats.since.get_or_insert(now);
         let elapsed = now - since;
         if elapsed >= Duration::from_millis(500) {
-            let fps = r.stats.frames as f64 / elapsed.as_secs_f64();
-            let tick_ms = r.stats.tick_time.as_secs_f64() * 1e3 / r.stats.ticks.max(1) as f64;
+            game.fps = (r.stats.frames as f64 / elapsed.as_secs_f64()) as f32;
+            if r.stats.ticks > 0 {
+                game.tick_ms = (r.stats.tick_time.as_secs_f64() * 1e3 / r.stats.ticks as f64) as f32;
+            }
             let status = format!(
-                "{fps:.0} fps ({:.2} ms) — tick {} ({tick_ms:.2} ms) — {} units — {}",
-                1e3 / fps,
+                "{:.0} fps ({:.2} ms) — tick {} ({:.2} ms) — {} units — {}",
+                game.fps,
+                1e3 / game.fps,
                 game.world.tick(),
+                game.tick_ms,
                 game.instances.len(),
                 r.renderer.gpu_name(),
             );
@@ -291,26 +396,35 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(r) = self.running.as_mut() else { return };
+        // egui sees every event first; what it uses does not reach the game.
+        let consumed = r.egui_state.on_window_event(&r.window, &event).consumed;
+        let ctx = r.egui_state.egui_ctx().clone();
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => r.renderer.resize(size.width, size.height),
+            WindowEvent::RedrawRequested => {
+                if let Err(e) = self.frame() {
+                    self.fail(event_loop, e);
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else { return };
-                match event.state {
-                    ElementState::Pressed => {
-                        r.keys.insert(code);
-                        match code {
-                            KeyCode::Escape => event_loop.exit(),
-                            KeyCode::Space if !event.repeat => {
-                                let units = self.game.world.units();
-                                self.game.issue(Command::Wander { units });
-                            }
-                            _ => {}
-                        }
+                if event.state == ElementState::Released {
+                    r.keys.remove(&code);
+                    return;
+                }
+                if consumed || ctx.egui_wants_keyboard_input() {
+                    return;
+                }
+                r.keys.insert(code);
+                match code {
+                    KeyCode::Escape => event_loop.exit(),
+                    KeyCode::F1 if !event.repeat => self.game.panel.open = !self.game.panel.open,
+                    KeyCode::Space if !event.repeat => {
+                        let units = self.game.world.units();
+                        self.game.issue(Command::Wander { units });
                     }
-                    ElementState::Released => {
-                        r.keys.remove(&code);
-                    }
+                    _ => {}
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -321,7 +435,7 @@ impl ApplicationHandler for App {
                 r.cursor = Some(position);
             }
             WindowEvent::CursorLeft { .. } => r.cursor = None,
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta, .. } if !consumed && !ctx.egui_wants_pointer_input() => {
                 let steps = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
@@ -329,16 +443,12 @@ impl ApplicationHandler for App {
                 self.game.camera.zoom(steps);
             }
             WindowEvent::MouseInput { state, button, .. } => match (button, state) {
-                (MouseButton::Middle, ElementState::Pressed) => r.rotating_from = r.cursor.map(|c| c.x),
                 (MouseButton::Middle, ElementState::Released) => r.rotating_from = None,
+                _ if consumed || ctx.egui_wants_pointer_input() => {}
+                (MouseButton::Middle, ElementState::Pressed) => r.rotating_from = r.cursor.map(|c| c.x),
                 (MouseButton::Right, ElementState::Pressed) => self.order_move(),
                 _ => {}
             },
-            WindowEvent::RedrawRequested => {
-                if let Err(e) = self.frame() {
-                    self.fail(event_loop, e);
-                }
-            }
             _ => {}
         }
     }

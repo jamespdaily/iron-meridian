@@ -5,7 +5,7 @@ A dieselpunk real-time strategy game on a custom Rust + Vulkan engine. Personal 
 - [Game design](docs/game-design.md): pillars, factions, systems, UI and art direction, phases
 - [Technical architecture](docs/architecture.md): engine, deterministic simulation, renderer, UI, assets, tools
 
-**Status:** Phase 1 (engine skeleton), part 1 of 2: deterministic simulation, Vulkan renderer, RTS camera.
+**Status:** Phase 1 (engine skeleton) done: deterministic simulation, Vulkan renderer with a frame graph, RTS camera, debug panel, Tracy profiling.
 
 ## Build and run
 
@@ -17,6 +17,8 @@ in debug builds, install the [Vulkan SDK](https://vulkan.lunarg.com/) (it provid
 cargo run --release                 # play (vsync on)
 cargo run --release -- --no-vsync   # uncapped frame rate
 cargo run --release -- --screenshot out.png --ticks 200   # headless render to PNG
+cargo run --release -- --debug-ui   # start with the debug panel open
+cargo run --release --features profile   # stream timings to Tracy
 cargo run --release -- --help
 ```
 
@@ -27,10 +29,15 @@ cargo run --release -- --help
 | Mouse wheel | Zoom |
 | Right-click | Send every unit to that spot (formation) |
 | Space | Set every unit wandering again |
+| F1 | Debug panel: frame-time graph, pause / step / speed, state hash, camera, GPU |
 | Esc | Quit |
 
 The title bar shows frame rate, frame time, simulation tick time, unit count and GPU.
 Environment: `IM_VALIDATION=1` / `0` forces Vulkan validation on or off; `RUST_LOG=debug` for more logging.
+
+**Profiling:** build with `--features profile`, start the game, and connect the
+[Tracy](https://github.com/wolfpld/tracy) 0.14 profiler (the client speaks only that version). The game marks each frame, simulation tick,
+interpolation, UI build, command recording and the wait for the GPU.
 
 ## Workspace
 
@@ -39,8 +46,8 @@ Environment: `IM_VALIDATION=1` / `0` forces Vulkan validation on or off; `RUST_L
 | `crates/core` | Fixed-point maths, PCG32 random numbers, state hashing: deterministic on every platform |
 | `crates/ecs` | Entity handles and component storage with deterministic iteration |
 | `crates/sim` | The game simulation: 20 Hz ticks, commands in, state hash out; no floats, no OS |
-| `crates/render` | Vulkan 1.3 renderer (dynamic rendering, synchronization2, reverse-Z) |
-| `crates/game` | The client: window, input, RTS camera, interpolation, picking |
+| `crates/render` | Vulkan 1.3 renderer (dynamic rendering, synchronization2, reverse-Z), frame graph, egui drawing |
+| `crates/game` | The client: window, input, RTS camera, simulation clock, interpolation, picking, debug panel |
 
 ## Tests
 

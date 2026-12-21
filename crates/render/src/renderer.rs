@@ -1,7 +1,8 @@
 use crate::context::Context;
+use crate::graph::{FrameGraph, Start, Usage};
 use crate::mesh::{self, MeshData};
 use crate::pipeline::{self, Kind};
-use crate::resources::{Buffer, Image, one_time_submit, subresource};
+use crate::resources::{Buffer, Image, one_time_submit};
 use crate::swapchain::Swapchain;
 use anyhow::{Result, bail};
 use ash::vk;
@@ -10,6 +11,7 @@ use glam::{Mat4, Vec3};
 use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const FRAMES_IN_FLIGHT: usize = 2;
 const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
@@ -41,6 +43,14 @@ pub struct SceneView {
     pub sun_direction: Vec3,
     /// Fog density per metre.
     pub fog_density: f32,
+}
+
+/// The debug UI for one frame, as egui produced it.
+pub struct UiFrame<'a> {
+    pub primitives: &'a [egui::ClippedPrimitive],
+    /// Drained by [`Renderer::render`] as it applies the changes.
+    pub textures_delta: &'a mut egui::TexturesDelta,
+    pub pixels_per_point: f32,
 }
 
 /// One placeholder unit. Matches the unit shader's instance inputs.
@@ -75,6 +85,8 @@ struct Frame {
     in_flight: vk::Fence,
     image_available: vk::Semaphore,
     instances: Buffer,
+    /// egui textures to free once this frame's previous submission has finished.
+    textures_to_free: Vec<egui::TextureId>,
 }
 
 enum Output {
@@ -83,9 +95,12 @@ enum Output {
 }
 
 pub struct Renderer {
-    // Field order matters only for `Drop`, which tears everything down by hand
-    // before `ctx` drops last.
-    allocator: Option<Allocator>,
+    // `Drop` tears everything down by hand, egui first and the allocator
+    // last, before `ctx` destroys the device.
+    egui: Option<egui_ash_renderer::Renderer<egui_ash_renderer::allocator::GpuAllocator>>,
+    /// Command pool egui uses for texture uploads.
+    upload_pool: vk::CommandPool,
+    allocator: Option<Arc<Mutex<Allocator>>>,
     output: Option<Output>,
     depth: Option<Image>,
     layout: vk::PipelineLayout,
@@ -106,14 +121,16 @@ impl Renderer {
         };
         let ctx = Context::new(window)?;
         let device = &ctx.device;
-        let mut allocator = Allocator::new(&AllocatorCreateDesc {
+        let allocator = Arc::new(Mutex::new(Allocator::new(&AllocatorCreateDesc {
             instance: ctx.instance.clone(),
             device: device.clone(),
             physical_device: ctx.physical,
             debug_settings: Default::default(),
             buffer_device_address: false,
             allocation_sizes: Default::default(),
-        })?;
+        })?));
+        let mut guard = allocator.lock().expect("allocator lock");
+        let allocator_ref: &mut Allocator = &mut guard;
 
         let output = match target {
             Target::Window { size, vsync, .. } => {
@@ -123,7 +140,7 @@ impl Renderer {
                 let extent = vk::Extent2D { width: size.0, height: size.1 };
                 let image = Image::new(
                     device,
-                    &mut allocator,
+                    allocator_ref,
                     "offscreen colour",
                     OFFSCREEN_FORMAT,
                     extent,
@@ -137,12 +154,12 @@ impl Renderer {
             Output::Swapchain { swapchain, .. } => (swapchain.format, swapchain.extent),
             Output::Offscreen { extent, .. } => (OFFSCREEN_FORMAT, *extent),
         };
-        let depth = create_depth(device, &mut allocator, extent)?;
+        let depth = create_depth(device, allocator_ref, extent)?;
         let layout = pipeline::create_layout(device)?;
         let terrain_pipeline = pipeline::create(device, layout, Kind::Terrain, color_format, DEPTH_FORMAT)?;
         let unit_pipeline = pipeline::create(device, layout, Kind::Units, color_format, DEPTH_FORMAT)?;
-        let terrain_mesh = upload_mesh(&ctx, &mut allocator, "terrain", terrain)?;
-        let cube = upload_mesh(&ctx, &mut allocator, "cube", &mesh::cube())?;
+        let terrain_mesh = upload_mesh(&ctx, allocator_ref, "terrain", terrain)?;
+        let cube = upload_mesh(&ctx, allocator_ref, "cube", &mesh::cube())?;
 
         let mut frames = Vec::with_capacity(FRAMES_IN_FLIGHT);
         for i in 0..FRAMES_IN_FLIGHT {
@@ -160,11 +177,39 @@ impl Renderer {
                 let sem = device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
                 (pool, cmd, fence, sem)
             };
-            let instances = instance_buffer(device, &mut allocator, i, 1024)?;
-            frames.push(Frame { pool, cmd, in_flight, image_available, instances });
+            let instances = instance_buffer(device, allocator_ref, i, 1024)?;
+            frames.push(Frame { pool, cmd, in_flight, image_available, instances, textures_to_free: Vec::new() });
         }
+        drop(guard);
+
+        let egui = egui_ash_renderer::Renderer::with_gpu_allocator(
+            allocator.clone(),
+            device.clone(),
+            egui_ash_renderer::RenderMode::DynamicRendering(egui_ash_renderer::DynamicRendering {
+                color_attachment_format: color_format,
+                depth_attachment_format: None,
+                stencil_attachment_format: None,
+            }),
+            egui_ash_renderer::Options {
+                in_flight_frames: FRAMES_IN_FLIGHT,
+                enable_depth_test: false,
+                enable_depth_write: false,
+                srgb_framebuffer: is_srgb(color_format),
+            },
+        )?;
+        // SAFETY: valid create info on a live device.
+        let upload_pool = unsafe {
+            device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(ctx.queue_family)
+                    .flags(vk::CommandPoolCreateFlags::TRANSIENT | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?
+        };
 
         Ok(Renderer {
+            egui: Some(egui),
+            upload_pool,
             allocator: Some(allocator),
             output: Some(output),
             depth: Some(depth),
@@ -209,15 +254,38 @@ impl Renderer {
 
     /// Draws one frame. In a window it returns once the frame is queued for
     /// presentation; offscreen, once the GPU has finished it.
-    pub fn render(&mut self, view: &SceneView, units: &[UnitInstance]) -> Result<()> {
+    pub fn render(&mut self, view: &SceneView, units: &[UnitInstance], ui: Option<UiFrame>) -> Result<()> {
+        profiling::scope!("render");
         if self.rebuild_swapchain_if_stale()? {
             return Ok(());
         }
         let device = self.ctx.device.clone();
         let frame_index = self.frame_index;
         let fence = self.frames[frame_index].in_flight;
-        // SAFETY: the fence belongs to this device.
-        unsafe { device.wait_for_fences(&[fence], true, u64::MAX)? };
+        {
+            profiling::scope!("wait for frame in flight");
+            // SAFETY: the fence belongs to this device.
+            unsafe { device.wait_for_fences(&[fence], true, u64::MAX)? };
+        }
+        // That frame is finished, so the textures it was last to use can go.
+        let to_free = std::mem::take(&mut self.frames[frame_index].textures_to_free);
+        if !to_free.is_empty() {
+            let egui = self.egui.as_mut().expect("egui exists");
+            for id in to_free {
+                egui.free_texture(id)?;
+            }
+        }
+        let mut ui = ui;
+        if let Some(ui) = &mut ui {
+            profiling::scope!("upload ui textures");
+            let egui = self.egui.as_mut().expect("egui exists");
+            // egui 0.36 can send several deltas per texture; they apply in order.
+            for (id, deltas) in ui.textures_delta.set.drain() {
+                for delta in &deltas {
+                    egui.set_texture(self.ctx.queue, self.upload_pool, id, delta)?;
+                }
+            }
+        }
 
         // Pick the image to draw into.
         let (image, view_handle, extent, image_index) = match self.output.as_mut().expect("output exists") {
@@ -258,7 +326,10 @@ impl Renderer {
             sky: [SKY[0], SKY[1], SKY[2], 1.0],
         };
         let present = image_index.is_some();
-        self.record(frame_index, image, view_handle, extent, &constants, units.len() as u32, present)?;
+        self.record(frame_index, image, view_handle, extent, &constants, units.len() as u32, present, ui.as_ref())?;
+        if let Some(ui) = &mut ui {
+            self.frames[frame_index].textures_to_free.extend(ui.textures_delta.free.drain());
+        }
 
         let frame = &self.frames[frame_index];
         let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(frame.cmd)];
@@ -305,7 +376,7 @@ impl Renderer {
 
     #[allow(clippy::too_many_arguments)]
     fn record(
-        &self,
+        &mut self,
         frame_index: usize,
         image: vk::Image,
         view: vk::ImageView,
@@ -313,48 +384,51 @@ impl Renderer {
         constants: &SceneConstants,
         unit_count: u32,
         present: bool,
+        ui: Option<&UiFrame>,
     ) -> Result<()> {
-        let device = &self.ctx.device;
+        profiling::scope!("record");
+        let device = self.ctx.device.clone();
+        let device = &device;
         let frame = &self.frames[frame_index];
-        let cmd = frame.cmd;
+        let (cmd, pool, instances) = (frame.cmd, frame.pool, frame.instances.handle);
         let depth = self.depth.as_ref().expect("depth exists");
+        let depth = (depth.handle, depth.view);
         let terrain = self.terrain.as_ref().expect("terrain exists");
+        let terrain = (terrain.vertices.handle, terrain.indices.handle, terrain.index_count);
         let cube = self.cube.as_ref().expect("cube exists");
+        let cube = (cube.vertices.handle, cube.indices.handle, cube.index_count);
         // SAFETY: the pool's previous submission finished (fence waited in `render`),
         // and every handle recorded here is live.
         unsafe {
-            device.reset_command_pool(frame.pool, vk::CommandPoolResetFlags::empty())?;
+            device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty())?;
             device.begin_command_buffer(
                 cmd,
                 &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
 
-            let to_attachment = [
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                    .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                    .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .image(image)
-                    .subresource_range(subresource(vk::ImageAspectFlags::COLOR)),
-                // One depth image serves both frames in flight; this barrier orders them.
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
-                    .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
-                    .dst_stage_mask(
-                        vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                    )
-                    .dst_access_mask(
-                        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                    )
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
-                    .image(depth.handle)
-                    .subresource_range(subresource(vk::ImageAspectFlags::DEPTH)),
-            ];
-            device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&to_attachment));
+            let mut graph = FrameGraph::new();
+            let output = if present { Usage::Present } else { Usage::TransferSrc };
+            let color_id = graph.import(
+                "colour",
+                image,
+                vk::ImageAspectFlags::COLOR,
+                Start::Discard { last: output },
+                Some(output),
+            );
+            // One depth image serves both frames in flight; the graph orders their use.
+            let depth_id = graph.import(
+                "depth",
+                depth.0,
+                vk::ImageAspectFlags::DEPTH,
+                Start::Discard { last: Usage::DepthAttachment },
+                None,
+            );
+            graph.pass("scene", &[(color_id, Usage::ColorAttachment), (depth_id, Usage::DepthAttachment)]);
+            if ui.is_some() {
+                graph.pass("ui", &[(color_id, Usage::ColorAttachment)]);
+            }
+            let plan = graph.plan();
+            plan.record_before(device, cmd, 0);
 
             let color = [vk::RenderingAttachmentInfo::default()
                 .image_view(view)
@@ -363,7 +437,7 @@ impl Renderer {
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [SKY[0], SKY[1], SKY[2], 1.0] } })];
             let depth_attachment = vk::RenderingAttachmentInfo::default()
-                .image_view(depth.view)
+                .image_view(depth.1)
                 .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
                 .store_op(vk::AttachmentStoreOp::DONT_CARE)
@@ -399,33 +473,33 @@ impl Renderer {
             );
 
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.terrain_pipeline);
-            device.cmd_bind_vertex_buffers(cmd, 0, &[terrain.vertices.handle], &[0]);
-            device.cmd_bind_index_buffer(cmd, terrain.indices.handle, 0, vk::IndexType::UINT32);
-            device.cmd_draw_indexed(cmd, terrain.index_count, 1, 0, 0, 0);
+            device.cmd_bind_vertex_buffers(cmd, 0, &[terrain.0], &[0]);
+            device.cmd_bind_index_buffer(cmd, terrain.1, 0, vk::IndexType::UINT32);
+            device.cmd_draw_indexed(cmd, terrain.2, 1, 0, 0, 0);
 
             if unit_count > 0 {
                 device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.unit_pipeline);
-                device.cmd_bind_vertex_buffers(cmd, 0, &[cube.vertices.handle, frame.instances.handle], &[0, 0]);
-                device.cmd_bind_index_buffer(cmd, cube.indices.handle, 0, vk::IndexType::UINT32);
-                device.cmd_draw_indexed(cmd, cube.index_count, unit_count, 0, 0, 0);
+                device.cmd_bind_vertex_buffers(cmd, 0, &[cube.0, instances], &[0, 0]);
+                device.cmd_bind_index_buffer(cmd, cube.1, 0, vk::IndexType::UINT32);
+                device.cmd_draw_indexed(cmd, cube.2, unit_count, 0, 0, 0);
             }
             device.cmd_end_rendering(cmd);
 
-            let (layout, dst_stage, dst_access) = if present {
-                (vk::ImageLayout::PRESENT_SRC_KHR, vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE)
-            } else {
-                (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_READ)
-            };
-            let to_output = [vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                .dst_stage_mask(dst_stage)
-                .dst_access_mask(dst_access)
-                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .new_layout(layout)
-                .image(image)
-                .subresource_range(subresource(vk::ImageAspectFlags::COLOR))];
-            device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&to_output));
+            if let Some(ui) = ui {
+                plan.record_before(device, cmd, 1);
+                let color = [vk::RenderingAttachmentInfo::default()
+                    .image_view(view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)];
+                device.cmd_begin_rendering(
+                    cmd,
+                    &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&color),
+                );
+                self.egui.as_mut().expect("egui exists").cmd_draw(cmd, extent, ui.pixels_per_point, ui.primitives)?;
+                device.cmd_end_rendering(cmd);
+            }
+            plan.record_before(device, cmd, plan.pass_count());
             device.end_command_buffer(cmd)?;
         }
         Ok(())
@@ -441,10 +515,9 @@ impl Renderer {
         // SAFETY: plain wait.
         unsafe { device.device_wait_idle()? };
         let len = (extent.width * extent.height * 4) as u64;
-        let allocator = self.allocator.as_mut().expect("allocator exists");
         let readback = Buffer::new(
             &device,
-            allocator,
+            &mut self.allocator(),
             "readback",
             len,
             vk::BufferUsageFlags::TRANSFER_DST,
@@ -471,7 +544,7 @@ impl Renderer {
             };
         })?;
         let pixels = readback.read(len as usize).to_vec();
-        readback.destroy(&device, self.allocator.as_mut().expect("allocator exists"));
+        readback.destroy(&device, &mut self.allocator());
         Ok(pixels)
     }
 
@@ -497,9 +570,12 @@ impl Renderer {
         }
         let extent = swapchain.extent;
         self.output = Some(Output::Swapchain { swapchain, size, vsync, stale: false });
-        let allocator = self.allocator.as_mut().expect("allocator exists");
-        self.depth.take().expect("depth exists").destroy(&self.ctx.device, allocator);
-        self.depth = Some(create_depth(&self.ctx.device, allocator, extent)?);
+        let old_depth = self.depth.take().expect("depth exists");
+        let mut allocator = self.allocator();
+        old_depth.destroy(&self.ctx.device, &mut allocator);
+        let depth = create_depth(&self.ctx.device, &mut allocator, extent)?;
+        drop(allocator);
+        self.depth = Some(depth);
         Ok(false)
     }
 
@@ -508,23 +584,35 @@ impl Renderer {
         if self.frames[frame_index].instances.size >= needed {
             return Ok(());
         }
-        let device = &self.ctx.device;
-        let allocator = self.allocator.as_mut().expect("allocator exists");
+        let device = self.ctx.device.clone();
         let capacity = count.next_power_of_two();
-        let new = instance_buffer(device, allocator, frame_index, capacity)?;
+        let new = instance_buffer(&device, &mut self.allocator(), frame_index, capacity)?;
         // The frame's fence was waited on, so the GPU is done with the old buffer.
-        std::mem::replace(&mut self.frames[frame_index].instances, new).destroy(device, allocator);
+        let old = std::mem::replace(&mut self.frames[frame_index].instances, new);
+        old.destroy(&device, &mut self.allocator());
         Ok(())
+    }
+}
+
+impl Renderer {
+    fn allocator(&self) -> MutexGuard<'_, Allocator> {
+        self.allocator.as_ref().expect("allocator exists until drop").lock().expect("allocator lock")
     }
 }
 
 impl Drop for Renderer {
     fn drop(&mut self) {
-        let device = &self.ctx.device;
+        let device = self.ctx.device.clone();
+        let device = &device;
         // SAFETY: after the wait nothing is in use, and each object is destroyed exactly once.
         unsafe {
             let _ = device.device_wait_idle();
-            let allocator = self.allocator.as_mut().expect("allocator exists until drop");
+            // egui holds a reference to the allocator: it goes first.
+            drop(self.egui.take());
+            device.destroy_command_pool(self.upload_pool, None);
+            let shared = self.allocator.take().expect("allocator exists until drop");
+            let mut guard = shared.lock().expect("allocator lock");
+            let allocator: &mut Allocator = &mut guard;
             for frame in self.frames.drain(..) {
                 device.destroy_semaphore(frame.image_available, None);
                 device.destroy_fence(frame.in_flight, None);
@@ -546,9 +634,13 @@ impl Drop for Renderer {
                 Some(Output::Offscreen { image, .. }) => image.destroy(device, allocator),
                 None => {}
             }
+            drop(guard);
+            // The allocator must go before the device, which `ctx` destroys when it drops next.
+            match Arc::try_unwrap(shared) {
+                Ok(allocator) => drop(allocator),
+                Err(_) => log::error!("GPU allocator still shared at shutdown; its memory leaks"),
+            }
         }
-        // The allocator must go before the device, which `ctx` destroys when it drops next.
-        drop(self.allocator.take());
     }
 }
 
@@ -614,4 +706,8 @@ fn upload_mesh(ctx: &Context, allocator: &mut Allocator, name: &str, mesh: &Mesh
     let vertices = upload(allocator, bytemuck::cast_slice(&mesh.vertices), vk::BufferUsageFlags::VERTEX_BUFFER)?;
     let indices = upload(allocator, bytemuck::cast_slice(&mesh.indices), vk::BufferUsageFlags::INDEX_BUFFER)?;
     Ok(GpuMesh { vertices, indices, index_count: mesh.indices.len() as u32 })
+}
+
+fn is_srgb(format: vk::Format) -> bool {
+    matches!(format, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB)
 }

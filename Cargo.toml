@@ -17,12 +17,19 @@ anyhow = "1"
 ash = "0.38"
 ash-window = "0.13"
 bytemuck = { version = "1", features = ["derive"] }
+# egui-ash-renderer 0.13 draws egui 0.36; keep egui and egui-winit on the same version.
+egui = "0.36"
+egui-ash-renderer = { version = "0.13", features = ["gpu-allocator"] }
+egui-winit = { version = "0.36", default-features = false, features = ["clipboard", "links", "wayland", "x11"] }
 glam = { version = "0.34", features = ["bytemuck"] }
 gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
 log = "0.4"
 env_logger = "0.11"
 naga = { version = "31", features = ["wgsl-in", "spv-out"] }
 png = "0.18"
+profiling = "1"
+# The version profiling 1.0 uses for its Tracy backend.
+tracy-client = "0.18"
 raw-window-handle = "0.6"
 winit = "0.30"
 

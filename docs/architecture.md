@@ -101,7 +101,7 @@ How the classic RTS games scale to thousands of units over a network: **send onl
 
 Vulkan 1.3 with dynamic rendering, synchronization2, descriptor indexing (bindless) and buffer device addresses.
 
-**Frame structure (render graph):** each frame is declared as a graph of passes. The graph places barriers automatically, reuses memory between passes and handles async compute.
+**Frame structure (render graph):** each frame is declared as a graph of passes and the images each one uses. The graph works out every layout transition and barrier; its planning is pure, so the barrier rules are unit-tested without a GPU. Phase 1 has two passes, the scene and the UI. Reusing memory between passes and async compute are added when there are passes that need them.
 
 **Passes (high tier):**
 1. **GPU culling:** frustum and occlusion culling on the GPU. Draws are issued indirectly, and meshlets go to mesh shaders.
@@ -145,8 +145,8 @@ Our own **retained-mode** UI (`crates/ui`):
 
 ## 10. Tools
 
-Built with `egui` into the game executable behind a dev flag:
-- entity inspector and simulation debugger (pause, step one tick, view flow fields)
+Built with `egui` into the game executable. Phase 1 has the debug panel (F1): a frame-time graph, simulation pause, single step and speed, the state hash, camera and GPU details. To come:
+- entity inspector and simulation debugger (view flow fields)
 - map editor (terrain sculpt and paint, place capture points and props)
 - particle and VFX editor
 - unit and weapon data editor (reads and writes RON)
@@ -169,7 +169,7 @@ Built with `egui` into the game executable behind a dev flag:
 5. A fixed 20 Hz simulation loop driving 1,000 moving cubes, interpolated for rendering.
 6. Tracy profiling and an `egui` debug panel.
 
-Phase 1 lands in two pull requests: the first covers items 1 and 3–5 plus the Vulkan device, swapchain and frames in flight; the second adds the render graph, Tracy and the `egui` debug panel.
+Phase 1 landed in two parts: first items 1–5 without the render graph, then the render graph, Tracy and the `egui` debug panel. Tracy is opt-in through the `profile` feature, so normal builds carry no profiling code. egui-ash-renderer pins egui 0.36, so egui and egui-winit stay on that version until it moves.
 
 **Done when:** you can fly over 3D terrain with 1,000 interpolated cubes at 144+ fps, with the simulation provably deterministic.
 

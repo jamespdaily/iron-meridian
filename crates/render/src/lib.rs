@@ -6,6 +6,7 @@
 //! synchronization2, reverse-Z depth, and two frames in flight.
 
 mod context;
+pub mod graph;
 pub mod mesh;
 mod pipeline;
 mod renderer;
@@ -13,4 +14,7 @@ mod resources;
 mod swapchain;
 
 pub use mesh::{MeshData, Vertex};
-pub use renderer::{Renderer, SceneView, Target, UnitInstance};
+pub use renderer::{Renderer, SceneView, Target, UiFrame, UnitInstance};
+
+/// The egui version the renderer draws, re-exported so the client uses the same one.
+pub use egui;
