@@ -1,0 +1,180 @@
+# Iron Meridian: Technical Architecture
+
+*Companion to `game-design.md`. Describes how the engine and game are built. Decisions are recorded with their reasons; when one changes, update it here.*
+
+---
+
+## 1. Goals and constraints
+
+| Goal | Consequence |
+|---|---|
+| Full control, minimal boilerplate | Our own engine. Small focused libraries for solved problems, no framework (no Bevy, Unity or Unreal). |
+| Look stunning on high-end PCs (development machine: RTX 4090) | Vulkan 1.3 used directly, with ray tracing and mesh shaders; cheaper fallbacks for mid-range GPUs. |
+| Thousands of units, replays, multiplayer later | Deterministic lockstep simulation from day one. |
+| Commander possession later | Every unit is driven by a controller that can be either the AI or the player. |
+| Fast iteration | Data-driven content, hot reload, in-engine tools. |
+
+**Target hardware:**
+- **High tier:** RTX 4090, 4K, 120+ fps with DLSS.
+- **Mid tier:** RTX 3070 class, 1440p at 60+ fps, ray tracing off and fallbacks on.
+- **Platform:** Windows first. Linux is nice to have (Vulkan makes it cheap).
+
+## 2. Language and core libraries
+
+**Rust (stable)**, as a Cargo workspace.
+
+| Need | Choice | Why |
+|---|---|---|
+| Window and input | `winit` | The standard; cross-platform |
+| Graphics API | `ash` (raw Vulkan 1.3) | Access to ray tracing, mesh shaders, bindless resources and DLSS; wgpu hides these |
+| GPU memory | `gpu-allocator` | Solved problem |
+| Shaders | Slang compiled to SPIR-V (alternative: HLSL via DXC) | Modern language; good tooling for ray tracing and mesh shaders |
+| Math (rendering) | `glam` | Fast SIMD maths for rendering |
+| Math (simulation) | Our own fixed-point types (`fixed` crate as a base) | Determinism (section 4) |
+| Audio | `kira` | Game-focused audio; tweens, mixing |
+| Text | `cosmic-text` with our own MSDF atlas | Shaping plus crisp text at any scale |
+| UI layout | `taffy` | Flexbox and grid layout without writing a layout engine |
+| Dev tools UI | `egui` | Debug panels and editors only; never shipped in the game UI |
+| Serialization | `serde`, RON for authored data, `bincode` for cooked data | Readable source files, fast binary at runtime |
+| Profiling | `tracy-client` | Frame profiler that tracks both CPU and GPU |
+| Meshes | `meshoptimizer` | LODs, meshlets, vertex cache optimisation |
+| Upscaling | NVIDIA Streamline (DLSS), FSR as fallback | Required for 4K with ray tracing |
+
+The ECS is written by us (section 5); the simulation is the heart of the game and must be deterministic in ways general-purpose ECS libraries don't guarantee.
+
+## 3. Workspace layout
+
+```
+iron-meridian/
+├── crates/
+│   ├── core/        # fixed-point maths, deterministic RNG, IDs, shared types
+│   ├── ecs/         # our archetype ECS
+│   ├── sim/         # game simulation: deterministic, headless, no rendering or OS code
+│   ├── net/         # lockstep, command transport, desync detection
+│   ├── ai/          # skirmish AI and unit behaviours (produce commands like players do)
+│   ├── render/      # Vulkan renderer
+│   ├── ui/          # retained-mode game UI
+│   ├── audio/
+│   ├── assets/      # runtime asset loading, hot reload
+│   ├── cooker/      # offline asset pipeline (glTF → engine formats)
+│   ├── tools/       # editor, map editor, particle editor (egui)
+│   └── game/        # client binary: ties everything together
+├── data/            # authored content: units, weapons, factions (RON), UI screens
+├── assets/          # source art (glTF, textures), tracked with Git LFS
+└── docs/
+```
+
+**The hard rule: `sim` depends on nothing that touches the OS, the GPU or floating-point maths.** It can be run headless, tested at full speed, and run thousands of AI-vs-AI matches for balance and desync testing.
+
+## 4. Simulation: deterministic lockstep
+
+How the classic RTS games scale to thousands of units over a network: **send only commands, never state.**
+
+- **Fixed tick rate: 20 Hz** (50 ms). Rendering runs as fast as the GPU allows and interpolates between ticks.
+- **Every input becomes a `Command`** (move, attack, build, use ability…), timestamped for a future tick. Player input, AI and network all produce the same commands, so the AI can't cheat by accident.
+- **Every peer runs the identical simulation** on the same command list, so every peer reaches the same state.
+- **Determinism rules:**
+  - Fixed-point maths only in `sim` (for example 32.32 or 48.16 for positions; to be decided in Phase 1). No `f32` or `f64`.
+  - One seeded RNG owned by the simulation.
+  - No iterating over `HashMap` (use sorted or indexed containers). No reading the system time. No threads whose results can arrive in different orders.
+  - Entity IDs are allocated deterministically.
+- **Desync detection:** each tick hashes the simulation state, and peers compare hashes. CI runs lockstep "two peers in one process" tests.
+- **Replays come for free:** a replay is the starting seed plus the command list.
+- **Multiplayer (Phase 5):** peer-to-peer or relay-server lockstep with input delay of about 100 ms (2 ticks), hidden by immediate local feedback (sounds, order lines).
+- **Commander possession and lockstep:** direct control is also sent as commands (stick input sampled each tick). Input delay is more noticeable in direct control. This is a known risk for Phase 5; options include client-side prediction for the possessed unit only.
+
+## 5. ECS
+
+- **Archetype-based storage**: entities with the same set of components share tightly packed arrays.
+- **Systems run in a fixed, explicit order** inside the simulation tick. Running in parallel is allowed only where the results are provably independent of order.
+- **Components are plain data**; all game rules live in systems.
+- The render, UI and audio side reads a **snapshot** of the simulation each tick (positions, states, events). It never writes back. All changes go through commands.
+
+## 6. Movement and pathfinding
+
+- **Flow fields** for groups: one field per destination, shared by every unit heading there. Scales to large groups.
+- **Hierarchical pathfinding** over map sectors for long routes. Fields are computed only for the sectors on the route.
+- **Local steering**: separation, avoidance and formation slots, so groups move as formations instead of piling up.
+- **Movement layers:** infantry, wheeled vehicles, tracked vehicles, walkers and aircraft each have their own passability. Terrain deformation (craters) marks the affected fields for rebuilding.
+
+## 7. Renderer
+
+Vulkan 1.3 with dynamic rendering, synchronization2, descriptor indexing (bindless) and buffer device addresses.
+
+**Frame structure (render graph):** each frame is declared as a graph of passes. The graph places barriers automatically, reuses memory between passes and handles async compute.
+
+**Passes (high tier):**
+1. **GPU culling:** frustum and occlusion culling on the GPU. Draws are issued indirectly, and meshlets go to mesh shaders.
+2. **Visibility buffer or thin G-buffer:** depth, normals, material ID and velocity.
+3. **Clustered lighting:** many dynamic lights from muzzle flashes, fires and arcs.
+4. **Ray-traced shadows** from the sun and key lights, with cascaded shadow maps as the fallback.
+5. **Global illumination:** ray-traced diffuse GI with a probe cache, and a screen-space or baked fallback.
+6. **Volumetrics:** froxel fog, smoke and steam, which matter a lot for the dieselpunk look.
+7. **GPU particles:** compute-simulated, lit and casting shadows.
+8. **Terrain:** a heightfield with clipmaps, blended materials, decals for tracks and scorch marks, and deformation.
+9. **Post-processing:** TAA or DLSS, bloom, tone mapping, colour grading, optional tilt-shift depth of field (the miniatures look).
+
+**Visual clarity tools** (built into the renderer):
+- a pass that draws team colour on the mask channel
+- an outline and highlight pass for selection and hover
+- a debug view that shows only unit silhouettes
+
+**Mid-tier fallbacks:** each ray-tracing feature has a non-ray-traced path. Hardware tiers are selected at startup and can be overridden in settings.
+
+## 8. Game UI
+
+Our own **retained-mode** UI (`crates/ui`):
+- Widget tree → `taffy` layout → batched GPU draw lists (quads, MSDF text, nine-slice frames, shader-driven effects).
+- **Animation is built in:** every widget property can be driven by springs or eased tweens.
+- **Screens are defined in data files** in `data/ui/` that hot-reload, with style sheets for each faction skin.
+- **Data binding:** the UI reads simulation snapshots through view-model structs. UI actions produce `Command`s like any other input.
+- **Nested tooltips** are a core widget, not an afterthought.
+- **Backdrop effects:** UI shaders can sample the scene behind them, for blur, frosted glass and heat haze.
+- **Performance budget:** under 0.5 ms of CPU time per frame for the in-match HUD.
+
+## 9. Assets and the cooker
+
+- **Source formats:** glTF 2.0 for meshes, skeletons and animation; PNG or EXR for textures; RON for gameplay data.
+- **Cooker** (`crates/cooker`, a command-line tool and library):
+  - Meshes: `meshoptimizer` for LODs, meshlets and vertex cache optimisation; tangents generated.
+  - Textures: BC7 for colour, BC5 for normals, BC4 for masks; mipmaps generated.
+  - Output: engine binary format plus pack files with an index.
+  - **Checks:** silhouette test renders, team-colour mask present, triangle and texture budgets per unit class, brightness caps on effect materials.
+- **Hot reload:** the game watches cooked output and swaps assets and data while running.
+- **AI-assisted tools:** local ComfyUI workflows (concept passes, icons, textures) can be called from cooker scripts. Generated files are source assets like any other.
+
+## 10. Tools
+
+Built with `egui` into the game executable behind a dev flag:
+- entity inspector and simulation debugger (pause, step one tick, view flow fields)
+- map editor (terrain sculpt and paint, place capture points and props)
+- particle and VFX editor
+- unit and weapon data editor (reads and writes RON)
+- replay viewer with a timeline
+
+## 11. Testing and CI
+
+- **Simulation unit tests**: pure and fast, in `sim`.
+- **Determinism tests:** run the same command list twice, and on two "peers", and assert the state hashes match every tick.
+- **Headless AI-vs-AI matches** on CI for stability, desyncs and balance trends.
+- **Visual regression tests:** render fixed scenes to images and compare them within tolerance (later).
+- **CI:** `cargo fmt`, `clippy -D warnings`, tests, a cooker run over sample assets.
+
+## 12. Phase 1 deliverable (the first code)
+
+1. Workspace and CI set up.
+2. `winit` window, Vulkan device, swapchain, render graph skeleton.
+3. An RTS camera (pan, zoom, rotate, edge scroll).
+4. Heightfield terrain with one material, lit by the sun.
+5. A fixed 20 Hz simulation loop driving 1,000 moving cubes, interpolated for rendering.
+6. Tracy profiling and an `egui` debug panel.
+
+**Done when:** you can fly over 3D terrain with 1,000 interpolated cubes at 144+ fps, with the simulation provably deterministic.
+
+## 13. Open technical questions
+
+- Fixed-point format and precision (decided in Phase 1 by profiling).
+- Visibility buffer or thin G-buffer (decided by prototyping in Phase 1–2).
+- Shader language: Slang or HLSL (Slang preferred; confirm its tooling is mature enough in Phase 1).
+- Network topology for multiplayer: peer-to-peer or relay server (Phase 5).
+- Prediction for the possessed commander under lockstep (Phase 5).
