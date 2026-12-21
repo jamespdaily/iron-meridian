@@ -13,9 +13,9 @@ mod command;
 mod terrain;
 mod world;
 
-pub use command::{Command, CommandSchedule};
+pub use command::{Command, CommandSchedule, Order, PlayerId};
 pub use terrain::Terrain;
-pub use world::{MoveMode, Mover, SimConfig, Snapshot, UnitView, World};
+pub use world::{Mover, PLAYERS, SimConfig, Snapshot, UnitView, World};
 
 use im_core::Fixed;
 

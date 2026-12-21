@@ -4,3 +4,4 @@ pub mod camera;
 pub mod clock;
 pub mod debug_ui;
 pub mod scene;
+pub mod selection;
