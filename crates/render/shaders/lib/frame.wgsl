@@ -22,7 +22,8 @@ struct Frame {
     camera_pos: vec4<f32>,
     // xy: size in pixels; z: pixels one metre covers at one metre away; w: seconds.
     screen: vec4<f32>,
-    // x: 1 / the length of the map's side in metres.
+    // x: 1 / the length of the map's side in metres; y: squares of its grid
+    // along a side; z: squares to a metre.
     map: vec4<f32>,
     lights: array<PointLight, 32>,
 }

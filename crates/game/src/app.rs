@@ -79,6 +79,7 @@ impl App {
             .with_inner_size(PhysicalSize::new(self.options.size.0, self.options.size.1));
         let window = event_loop.create_window(attributes)?;
         let size = window.inner_size();
+        let data = front::data()?;
         let mut renderer = Renderer::new(
             Target::Window {
                 display: window.display_handle()?.as_raw(),
@@ -87,8 +88,9 @@ impl App {
                 vsync: self.options.vsync,
             },
             &self.game.terrain.mesh(),
+            &models::ground(&data)?,
             &models::all(),
-            &models::figures(&front::data()?)?,
+            &models::figures(&data)?,
         )?;
         renderer.load_ui(&self.front.ui.art)?;
         log::info!("rendering on {}", renderer.gpu_name());

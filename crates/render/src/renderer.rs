@@ -2,6 +2,8 @@ use crate::context::Context;
 use crate::effects::{self, Light, MAX_LIGHTS, Mark, Particle};
 use crate::figure::{self, Bone, Figure, FigureBatch, FigureInstance, FigureMesh};
 use crate::graph::{FrameGraph, ImageId, Plan, Start, Usage};
+use crate::grass::{self, Heights, Patch};
+use crate::ground::Ground;
 use crate::mesh::{DrawList, MeshData, ModelInstance, ModelMesh};
 use crate::pipeline::{PUSH_STAGES, Pipelines, Solid};
 use crate::resources::{Buffer, Image, ImageInfo, one_time_submit, upload_texture};
@@ -88,8 +90,8 @@ struct FrameUniforms {
 }
 
 impl FrameUniforms {
-    /// `lights` are at most [`MAX_LIGHTS`]; `map_size` is the side of the map in metres.
-    fn new(view: &SceneView, extent: vk::Extent2D, map_size: f32, lights: &[Light]) -> FrameUniforms {
+    /// `lights` are at most [`MAX_LIGHTS`].
+    fn new(view: &SceneView, extent: vk::Extent2D, ground: &Heights, lights: &[Light]) -> FrameUniforms {
         let mut lit = [Light::zeroed(); MAX_LIGHTS];
         lit[..lights.len()].copy_from_slice(lights);
         let sun = view.sun_direction.normalize();
@@ -105,7 +107,7 @@ impl FrameUniforms {
             sun_dir: sun.extend(lights.len() as f32),
             camera_pos: view.camera_position.extend(view.fog_density),
             screen: Vec4::new(width, height, focal * height / 2.0, view.time),
-            map: Vec4::new(1.0 / map_size, 0.0, 0.0, 0.0),
+            map: Vec4::new(1.0 / ground.size, ground.cells as f32, ground.cells as f32 / ground.size, 0.0),
             lights: lit,
         }
     }
@@ -144,6 +146,15 @@ struct GpuFigures {
     vertices: Buffer,
     indices: Buffer,
     all: Vec<GpuFigure>,
+    sampler: vk::Sampler,
+    pool: vk::DescriptorPool,
+}
+
+/// The ground's textures.
+struct GpuGround {
+    textures: Vec<Image>,
+    heights: Buffer,
+    set: vk::DescriptorSet,
     sampler: vk::Sampler,
     pool: vk::DescriptorPool,
 }
@@ -236,8 +247,9 @@ pub struct Renderer {
     ground_marks: Option<Image>,
     /// Whether `ground_marks` has been wiped clean for its first use.
     marks_ready: bool,
-    /// The side of the map, metres.
-    map_size: f32,
+    heights: Heights,
+    /// Where grass stands this frame.
+    grass: Vec<Patch>,
     pipelines: Pipelines,
     descriptors: vk::DescriptorPool,
     linear_clamp: vk::Sampler,
@@ -245,6 +257,7 @@ pub struct Renderer {
     ui_sheets: Option<Sheets>,
     gpu_times: Vec<PassTime>,
     terrain: Option<GpuMesh>,
+    ground: Option<GpuGround>,
     models: Option<GpuModels>,
     figures: Option<GpuFigures>,
     /// This frame's draws; empty models are left out.
@@ -258,7 +271,13 @@ pub struct Renderer {
 
 impl Renderer {
     /// [`DrawList`]s refer to `models` and `figures` by their places in the slices.
-    pub fn new(target: Target, terrain: &MeshData, models: &[ModelMesh], figures: &[Figure]) -> Result<Renderer> {
+    pub fn new(
+        target: Target,
+        terrain: &MeshData,
+        ground: &Ground,
+        models: &[ModelMesh],
+        figures: &[Figure],
+    ) -> Result<Renderer> {
         let window = match &target {
             Target::Window { display, window, .. } => Some((*display, *window)),
             Target::Offscreen { .. } => None,
@@ -326,7 +345,7 @@ impl Renderer {
                 levels: 1,
             },
         )?;
-        let map_size = terrain.vertices.iter().map(|v| v.position[0]).fold(1.0, f32::max);
+        let heights = Heights::of(terrain);
         let pipelines = Pipelines::new(device, color_format)?;
         let sampler = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
@@ -340,6 +359,7 @@ impl Renderer {
             unsafe { (device.create_sampler(&sampler, None)?, device.create_sampler(&comparison, None)?) };
         let descriptors = descriptor_pool(device)?;
         let terrain_mesh = upload_mesh(&ctx, allocator_ref, "terrain", terrain)?;
+        let ground = upload_ground(&ctx, allocator_ref, pipelines.ground.set, ground, &heights)?;
         let models = upload_models(&ctx, allocator_ref, models)?;
         let figures = upload_figures(&ctx, allocator_ref, pipelines.figure.set, figures)?;
 
@@ -428,7 +448,8 @@ impl Renderer {
             shadow_atlas: Some(shadow_atlas),
             ground_marks: Some(ground_marks),
             marks_ready: false,
-            map_size,
+            heights,
+            grass: Vec::new(),
             pipelines,
             descriptors,
             linear_clamp,
@@ -436,6 +457,7 @@ impl Renderer {
             ui_sheets: None,
             gpu_times: Vec::new(),
             terrain: Some(terrain_mesh),
+            ground: Some(ground),
             models: Some(models),
             figures: Some(figures),
             batches: Vec::new(),
@@ -612,6 +634,7 @@ impl Renderer {
         // SAFETY: the frame's previous submission has completed (fence above).
         unsafe { device.reset_fences(&[fence])? };
 
+        self.grass = grass::patches(view.view_proj, view.camera_position, &self.heights);
         effects::brightest(&mut scene.lights);
         effects::sort_back_to_front(&mut scene.particles, view.camera_position);
         self.reserve(frame_index, scene, ui.as_ref().map(|ui| ui.canvas))?;
@@ -633,7 +656,7 @@ impl Renderer {
 
         self.write_figures(frame_index, scene, view, extent);
 
-        self.frames[frame_index].uniforms.write(&[FrameUniforms::new(view, extent, self.map_size, &scene.lights)]);
+        self.frames[frame_index].uniforms.write(&[FrameUniforms::new(view, extent, &self.heights, &scene.lights)]);
         let output = OutputImage { image, view: view_handle, extent, present: image_index.is_some() };
         self.record(frame_index, &output, ui.as_ref())?;
         self.marks_ready = true;
@@ -861,6 +884,7 @@ impl Renderer {
                     begin_rendering(device, cmd, output.extent, &[], Some(&depth));
                     self.bind(cmd, pipelines.scene.layout, sets.scene);
                     self.draw_solids(cmd, frame, |s| s.depth);
+                    self.draw_grass(cmd, pipelines.grass.depth);
                     device.cmd_end_rendering(cmd);
                 }
                 Pass::Scene => {
@@ -876,6 +900,7 @@ impl Renderer {
                     begin_rendering(device, cmd, output.extent, &[color], Some(&depth));
                     self.bind(cmd, pipelines.scene.layout, sets.scene);
                     self.draw_solids(cmd, frame, |s| s.color);
+                    self.draw_grass(cmd, pipelines.grass.color);
                     device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipelines.sky);
                     device.cmd_draw(cmd, 3, 1, 0, 0);
                     device.cmd_end_rendering(cmd);
@@ -910,6 +935,22 @@ impl Renderer {
         }
     }
 
+    /// Draws the standing grass.
+    fn draw_grass(&self, cmd: vk::CommandBuffer, pipeline: vk::Pipeline) {
+        let device = &self.ctx.device;
+        let (point, layout) = (vk::PipelineBindPoint::GRAPHICS, self.pipelines.ground.layout);
+        let ground = self.ground.as_ref().expect("the ground exists").set;
+        // SAFETY: called inside a pass with matching attachments; the set is live.
+        unsafe {
+            device.cmd_bind_pipeline(cmd, point, pipeline);
+            device.cmd_bind_descriptor_sets(cmd, point, layout, 1, &[ground], &[]);
+            for patch in &self.grass {
+                self.push(cmd, layout, [patch.corner.x, patch.corner.y, 0.0, 0.0]);
+                device.cmd_draw(cmd, grass::TUFT_VERTICES, patch.tufts, 0, 0);
+            }
+        }
+    }
+
     /// Draws the terrain and the models with whichever pipeline `which` picks.
     fn draw_solids(&self, cmd: vk::CommandBuffer, frame: &Frame, which: impl Fn(&Solid) -> vk::Pipeline) {
         let device = &self.ctx.device;
@@ -918,6 +959,9 @@ impl Renderer {
         // SAFETY: called inside a pass with matching attachments, with live buffers.
         unsafe {
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, which(&self.pipelines.terrain));
+            let (point, layout) = (vk::PipelineBindPoint::GRAPHICS, self.pipelines.ground.layout);
+            let ground = self.ground.as_ref().expect("the ground exists").set;
+            device.cmd_bind_descriptor_sets(cmd, point, layout, 1, &[ground], &[]);
             device.cmd_bind_vertex_buffers(cmd, 0, &[terrain.vertices.handle], &[0]);
             device.cmd_bind_index_buffer(cmd, terrain.indices.handle, 0, vk::IndexType::UINT32);
             device.cmd_draw_indexed(cmd, terrain.index_count, 1, 0, 0, 0);
@@ -1150,6 +1194,14 @@ impl Drop for Renderer {
                 mesh.vertices.destroy(device, allocator);
                 mesh.indices.destroy(device, allocator);
             }
+            if let Some(ground) = self.ground.take() {
+                for image in ground.textures {
+                    image.destroy(device, allocator);
+                }
+                ground.heights.destroy(device, allocator);
+                device.destroy_sampler(ground.sampler, None);
+                device.destroy_descriptor_pool(ground.pool, None);
+            }
             if let Some(models) = self.models.take() {
                 models.vertices.destroy(device, allocator);
                 models.indices.destroy(device, allocator);
@@ -1363,6 +1415,54 @@ fn upload_models(ctx: &Context, allocator: &mut Allocator, models: &[ModelMesh])
     })
 }
 
+fn upload_ground(
+    ctx: &Context,
+    allocator: &mut Allocator,
+    layout: vk::DescriptorSetLayout,
+    ground: &Ground,
+    heights: &Heights,
+) -> Result<GpuGround> {
+    let (sampler, pool) = detail_set_parts(ctx, 1, 8, vk::SamplerAddressMode::REPEAT)?;
+    let mut textures = Vec::new();
+    for m in ground.all() {
+        textures.push(upload_texture(ctx, allocator, "ground colour", vk::Format::R8G8B8A8_SRGB, &m.color)?);
+        textures.push(upload_texture(ctx, allocator, "ground surface", vk::Format::R8G8B8A8_UNORM, &m.surface)?);
+    }
+    let heights = upload(ctx, allocator, "ground heights", &heights.all, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+    let images = textures.iter().map(|t| Binding::Image(t.view));
+    let bindings: Vec<_> = images.chain([Binding::Sampler(sampler), Binding::Storage(heights.handle)]).collect();
+    let set = write_set(&ctx.device, pool, layout, &bindings)?;
+    Ok(GpuGround { textures, heights, set, sampler, pool })
+}
+
+/// A sampler for textures seen at a slant, and a pool for `sets` sets of `images` images,
+/// it and a buffer.
+fn detail_set_parts(
+    ctx: &Context,
+    sets: u32,
+    images: u32,
+    edge: vk::SamplerAddressMode,
+) -> Result<(vk::Sampler, vk::DescriptorPool)> {
+    let sizes = [
+        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: sets * images },
+        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: sets },
+        vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: sets },
+    ];
+    let slants = ctx.sharpest_slants;
+    let info = vk::SamplerCreateInfo::default()
+        .mag_filter(vk::Filter::LINEAR)
+        .min_filter(vk::Filter::LINEAR)
+        .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+        .address_mode_u(edge)
+        .address_mode_v(edge)
+        .anisotropy_enable(slants > 1.0)
+        .max_anisotropy(slants)
+        .max_lod(vk::LOD_CLAMP_NONE);
+    let pool = vk::DescriptorPoolCreateInfo::default().max_sets(sets).pool_sizes(&sizes);
+    // SAFETY: valid create infos on a live device.
+    unsafe { Ok((ctx.device.create_sampler(&info, None)?, ctx.device.create_descriptor_pool(&pool, None)?)) }
+}
+
 fn upload_figures(
     ctx: &Context,
     allocator: &mut Allocator,
@@ -1370,25 +1470,7 @@ fn upload_figures(
     figures: &[Figure],
 ) -> Result<GpuFigures> {
     let count = figures.len().max(1) as u32;
-    let sizes = [
-        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: count * 3 },
-        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: count },
-    ];
-    let slants = ctx.sharpest_slants;
-    let info = vk::SamplerCreateInfo::default()
-        .mag_filter(vk::Filter::LINEAR)
-        .min_filter(vk::Filter::LINEAR)
-        .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
-        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-        .anisotropy_enable(slants > 1.0)
-        .max_anisotropy(slants)
-        .max_lod(vk::LOD_CLAMP_NONE);
-    // SAFETY: valid create infos on a live device.
-    let (sampler, pool) = unsafe {
-        let pool = vk::DescriptorPoolCreateInfo::default().max_sets(count).pool_sizes(&sizes);
-        (ctx.device.create_sampler(&info, None)?, ctx.device.create_descriptor_pool(&pool, None)?)
-    };
+    let (sampler, pool) = detail_set_parts(ctx, count, 3, vk::SamplerAddressMode::CLAMP_TO_EDGE)?;
     let (mut vertices, mut indices, mut all) = (Vec::new(), Vec::new(), Vec::new());
     for f in figures {
         let mut place = |m: &FigureMesh| {

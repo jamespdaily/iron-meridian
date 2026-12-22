@@ -13,6 +13,8 @@ mod context;
 mod effects;
 mod figure;
 pub mod graph;
+mod grass;
+mod ground;
 pub mod mesh;
 mod pipeline;
 mod renderer;
@@ -25,6 +27,7 @@ mod ui;
 
 pub use effects::{Light, Mark, Particle};
 pub use figure::{Figure, FigureCopy, FigureMesh, FigureVertex};
+pub use ground::{Ground, GroundMaterial};
 pub use mesh::{DrawList, MeshData, ModelInstance, ModelMesh, ModelVertex, Vertex};
 pub use renderer::{EguiFrame, Renderer, SceneView, Target, UiFrame};
 pub use timing::PassTime;
