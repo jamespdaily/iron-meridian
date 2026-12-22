@@ -19,6 +19,8 @@ pub struct Context {
     pub device: ash::Device,
     pub queue_family: u32,
     pub queue: vk::Queue,
+    /// Nanoseconds per GPU timestamp tick; `None` if the queue has no timestamps.
+    pub timestamp_period: Option<f32>,
 }
 
 pub struct Surface {
@@ -103,7 +105,25 @@ impl Context {
         // SAFETY: family and index were requested above.
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
 
-        Ok(Context { _entry: entry, instance, debug, surface, physical, device_name, device, queue_family, queue })
+        // SAFETY: plain queries on a live instance.
+        let timestamp_period = unsafe {
+            let family = instance.get_physical_device_queue_family_properties(physical)[queue_family as usize];
+            let limits = instance.get_physical_device_properties(physical).limits;
+            (family.timestamp_valid_bits > 0).then_some(limits.timestamp_period)
+        };
+
+        Ok(Context {
+            _entry: entry,
+            instance,
+            debug,
+            surface,
+            physical,
+            device_name,
+            device,
+            queue_family,
+            queue,
+            timestamp_period,
+        })
     }
 
     /// Validation errors reported so far (always 0 when validation is off).

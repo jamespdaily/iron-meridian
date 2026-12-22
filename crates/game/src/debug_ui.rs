@@ -2,7 +2,7 @@
 
 use crate::camera::RtsCamera;
 use crate::clock::{SPEEDS, SimClock};
-use im_render::egui;
+use im_render::{PassTime, egui};
 
 /// Frame-time history kept for the graph.
 pub const HISTORY: usize = 240;
@@ -18,6 +18,8 @@ pub struct DebugInfo<'a> {
     pub selected: usize,
     pub state_hash: u64,
     pub gpu: &'a str,
+    /// Each render pass and its milliseconds on the GPU; empty if unknown.
+    pub gpu_times: &'a [PassTime],
     /// `None` when validation is off.
     pub validation_errors: Option<u32>,
     pub resolution: (u32, u32),
@@ -62,6 +64,9 @@ impl DebugPanel {
                     ui.monospace(format!("{:6.0} fps   {last:6.2} ms/frame", info.fps));
                     ui.monospace(format!("sim tick  {:6.3} ms", info.tick_ms));
                     frame_time_graph(ui, info.frame_times);
+                    for (pass, ms) in info.gpu_times {
+                        ui.monospace(format!("gpu {pass:<10} {ms:6.2} ms"));
+                    }
                 });
                 egui::CollapsingHeader::new("Simulation").default_open(true).show(ui, |ui| {
                     ui.monospace(format!("tick {}   units {}   selected {}", info.tick, info.units, info.selected));
@@ -151,6 +156,7 @@ mod tests {
             selected: 0,
             state_hash: 0xdead_beef,
             gpu: "test GPU",
+            gpu_times: &[("shadows", 0.4)],
             validation_errors: Some(0),
             resolution: (1280, 720),
         }

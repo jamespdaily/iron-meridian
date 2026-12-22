@@ -14,6 +14,11 @@ pub enum Usage {
     ColorAttachment,
     /// Depth tested and written.
     DepthAttachment,
+    /// Depth tested and written, then resolved from many samples to one at the
+    /// end of the pass. Both the many-sample and the one-sample image use this.
+    DepthResolve,
+    /// Read by a fragment shader.
+    Sampled,
     /// Read by a copy.
     TransferSrc,
     /// Handed to the presentation engine.
@@ -42,6 +47,16 @@ impl Usage {
                 A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
                 L::DEPTH_ATTACHMENT_OPTIMAL,
             ),
+            // Vulkan does every resolve, even of depth, in the colour output stage.
+            Usage::DepthResolve => (
+                S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS | S::COLOR_ATTACHMENT_OUTPUT,
+                A::DEPTH_STENCIL_ATTACHMENT_READ
+                    | A::DEPTH_STENCIL_ATTACHMENT_WRITE
+                    | A::COLOR_ATTACHMENT_READ
+                    | A::COLOR_ATTACHMENT_WRITE,
+                L::DEPTH_ATTACHMENT_OPTIMAL,
+            ),
+            Usage::Sampled => (S::FRAGMENT_SHADER, A::SHADER_SAMPLED_READ, L::SHADER_READ_ONLY_OPTIMAL),
             Usage::TransferSrc => (S::COPY, A::TRANSFER_READ, L::TRANSFER_SRC_OPTIMAL),
             // The present engine waits on a semaphore, so no stage or access follows.
             Usage::Present => (S::NONE, A::NONE, L::PRESENT_SRC_KHR),
@@ -50,7 +65,7 @@ impl Usage {
     }
 
     fn writes(self) -> bool {
-        matches!(self, Usage::ColorAttachment | Usage::DepthAttachment)
+        matches!(self, Usage::ColorAttachment | Usage::DepthAttachment | Usage::DepthResolve)
     }
 }
 
@@ -170,6 +185,10 @@ impl Plan {
         self.pass_names.len()
     }
 
+    pub fn pass_name(&self, pass: usize) -> &'static str {
+        self.pass_names[pass]
+    }
+
     pub fn image_name(&self, id: ImageId) -> &'static str {
         self.images[id.0].name
     }
@@ -271,6 +290,18 @@ mod tests {
         assert_eq!(plan.before(1).len(), 1, "write then read: barrier");
         assert!(plan.before(2).is_empty(), "read then read: none");
         assert!(plan.before(3).is_empty(), "already in the finishing state");
+    }
+
+    #[test]
+    fn a_resolved_depth_is_made_readable_from_the_resolve_stage() {
+        let mut g = FrameGraph::new();
+        let depth = image(&mut g, "depth", Usage::Sampled, None);
+        g.pass("depth", &[(depth, Usage::DepthResolve)]);
+        g.pass("occlusion", &[(depth, Usage::Sampled)]);
+        let t = g.plan().before(1)[0];
+        assert!(t.from.stage.contains(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT));
+        assert!(write_part(t.from.access).contains(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE));
+        assert_eq!(t.to.layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
     }
 
     #[test]

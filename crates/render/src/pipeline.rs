@@ -1,77 +1,239 @@
-//! Graphics pipelines.
+//! Shader interfaces and graphics pipelines.
 
 use crate::mesh::Vertex;
-use crate::renderer::{SceneConstants, UnitInstance};
+use crate::renderer::UnitInstance;
+use crate::targets::DEPTH_FORMAT;
 use anyhow::Result;
 use ash::vk;
+use std::ffi::CStr;
 use std::io::Cursor;
 
-pub const TERRAIN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/terrain.spv"));
-pub const UNIT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/unit.spv"));
-
-pub fn create_layout(device: &ash::Device) -> Result<vk::PipelineLayout> {
-    let ranges = [vk::PushConstantRange {
-        stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-        offset: 0,
-        size: size_of::<SceneConstants>() as u32,
-    }];
-    // SAFETY: valid create info.
-    Ok(unsafe {
-        device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None)?
-    })
-}
-
-/// Whether the pipeline reads per-instance unit data after the per-vertex data.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    Terrain,
-    Units,
-}
-
-pub fn create(
-    device: &ash::Device,
-    layout: vk::PipelineLayout,
-    kind: Kind,
-    color_format: vk::Format,
-    depth_format: vk::Format,
-) -> Result<vk::Pipeline> {
-    let spv = match kind {
-        Kind::Terrain => TERRAIN_SPV,
-        Kind::Units => UNIT_SPV,
+macro_rules! shader {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"))
     };
-    let code = ash::util::read_spv(&mut Cursor::new(spv))?;
+}
+
+const TERRAIN: &[u8] = shader!("terrain");
+const UNIT: &[u8] = shader!("unit");
+const SKY: &[u8] = shader!("sky");
+const AO: &[u8] = shader!("ao");
+const AO_BLUR: &[u8] = shader!("ao_blur");
+const BLOOM_DOWN: &[u8] = shader!("bloom_down");
+const BLOOM_UP: &[u8] = shader!("bloom_up");
+const TONEMAP: &[u8] = shader!("tonemap");
+
+/// Bytes of push constants every pipeline accepts: one `vec4`.
+pub const PUSH_SIZE: u32 = 16;
+pub const PUSH_STAGES: vk::ShaderStageFlags =
+    vk::ShaderStageFlags::from_raw(vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw());
+
+/// One kind of descriptor set and the pipeline layout that uses it.
+pub struct Interface {
+    pub set: vk::DescriptorSetLayout,
+    pub layout: vk::PipelineLayout,
+}
+
+impl Interface {
+    /// Bindings are the frame's uniforms at 0, then `rest` from 1.
+    fn new(device: &ash::Device, rest: &[vk::DescriptorType]) -> Result<Interface> {
+        let bindings: Vec<_> = std::iter::once(&vk::DescriptorType::UNIFORM_BUFFER)
+            .chain(rest)
+            .enumerate()
+            .map(|(i, &ty)| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i as u32)
+                    .descriptor_type(ty)
+                    .descriptor_count(1)
+                    .stage_flags(PUSH_STAGES)
+            })
+            .collect();
+        let ranges = [vk::PushConstantRange { stage_flags: PUSH_STAGES, offset: 0, size: PUSH_SIZE }];
+        // SAFETY: valid create infos on a live device.
+        unsafe {
+            let set = device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+            let sets = [set];
+            let layout = device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&ranges),
+                None,
+            )?;
+            Ok(Interface { set, layout })
+        }
+    }
+
+    fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the caller guarantees nothing uses them any more.
+        unsafe {
+            device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_descriptor_set_layout(self.set, None);
+        }
+    }
+}
+
+/// What the vertex shader reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Input {
+    /// Nothing: a triangle over the whole screen, made from the vertex index.
+    Screen,
+    Mesh,
+    /// A mesh plus one [`UnitInstance`] per copy.
+    Instanced,
+}
+
+/// How a pipeline treats the depth buffer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Depth {
+    None,
+    /// Lays depth down.
+    Write,
+    /// Lays depth down, pushed away from the light a little so surfaces don't shadow themselves.
+    WriteBiased,
+    /// Draws only what is at least as near as the depth already there.
+    Test,
+}
+
+struct Spec<'a> {
+    spv: &'a [u8],
+    vertex: &'a CStr,
+    /// `None` for depth-only passes.
+    color: Option<vk::Format>,
+    input: Input,
+    depth: Depth,
+    samples: vk::SampleCountFlags,
+    /// Adds to what is there instead of replacing it.
+    additive: bool,
+}
+
+/// One mesh shader's pipelines.
+pub struct Solid {
+    pub shadow: vk::Pipeline,
+    pub depth: vk::Pipeline,
+    pub color: vk::Pipeline,
+}
+
+pub struct Pipelines {
+    /// Solid surfaces: shadow map, comparison sampler, occlusion.
+    pub scene: Interface,
+    /// Full-screen passes: two images and a sampler.
+    pub screen: Interface,
+    pub terrain: Solid,
+    pub units: Solid,
+    pub sky: vk::Pipeline,
+    pub ao: vk::Pipeline,
+    pub ao_blur: vk::Pipeline,
+    pub bloom_down: vk::Pipeline,
+    pub bloom_up: vk::Pipeline,
+    pub tonemap: vk::Pipeline,
+}
+
+impl Pipelines {
+    pub fn new(device: &ash::Device, output: vk::Format) -> Result<Pipelines> {
+        use crate::targets::{HDR_FORMAT, OCCLUSION_FORMAT, SAMPLES};
+        use vk::DescriptorType as D;
+        let scene = Interface::new(device, &[D::SAMPLED_IMAGE, D::SAMPLER, D::SAMPLED_IMAGE])?;
+        let screen = Interface::new(device, &[D::SAMPLED_IMAGE, D::SAMPLED_IMAGE, D::SAMPLER])?;
+        let one = vk::SampleCountFlags::TYPE_1;
+
+        let solid = |spv, input| -> Result<Solid> {
+            let make = |vertex, color, depth, samples| {
+                create(device, scene.layout, &Spec { spv, vertex, color, input, depth, samples, additive: false })
+            };
+            Ok(Solid {
+                shadow: make(c"vs_shadow", None, Depth::WriteBiased, one)?,
+                depth: make(c"vs_main", None, Depth::Write, SAMPLES)?,
+                color: make(c"vs_main", Some(HDR_FORMAT), Depth::Test, SAMPLES)?,
+            })
+        };
+        let full = |spv, format, additive| {
+            let spec = Spec {
+                spv,
+                vertex: c"vs_main",
+                color: Some(format),
+                input: Input::Screen,
+                depth: Depth::None,
+                samples: one,
+                additive,
+            };
+            create(device, screen.layout, &spec)
+        };
+        let sky = Spec {
+            spv: SKY,
+            vertex: c"vs_main",
+            color: Some(HDR_FORMAT),
+            input: Input::Screen,
+            depth: Depth::Test,
+            samples: SAMPLES,
+            additive: false,
+        };
+        Ok(Pipelines {
+            terrain: solid(TERRAIN, Input::Mesh)?,
+            units: solid(UNIT, Input::Instanced)?,
+            sky: create(device, scene.layout, &sky)?,
+            ao: full(AO, OCCLUSION_FORMAT, false)?,
+            ao_blur: full(AO_BLUR, OCCLUSION_FORMAT, false)?,
+            bloom_down: full(BLOOM_DOWN, HDR_FORMAT, false)?,
+            bloom_up: full(BLOOM_UP, HDR_FORMAT, true)?,
+            tonemap: full(TONEMAP, output, false)?,
+            scene,
+            screen,
+        })
+    }
+
+    pub fn destroy(&self, device: &ash::Device) {
+        let solids = [&self.terrain, &self.units].into_iter().flat_map(|s| [s.shadow, s.depth, s.color]);
+        let rest = [self.sky, self.ao, self.ao_blur, self.bloom_down, self.bloom_up, self.tonemap];
+        for pipeline in solids.chain(rest) {
+            // SAFETY: the caller guarantees nothing uses it any more.
+            unsafe { device.destroy_pipeline(pipeline, None) };
+        }
+        self.scene.destroy(device);
+        self.screen.destroy(device);
+    }
+}
+
+fn create(device: &ash::Device, layout: vk::PipelineLayout, spec: &Spec) -> Result<vk::Pipeline> {
+    let code = ash::util::read_spv(&mut Cursor::new(spec.spv))?;
     // SAFETY: the SPIR-V was produced and validated by naga at build time.
     let module = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)? };
-    let stages = [
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::VERTEX)
-            .module(module)
-            .name(c"vs_main"),
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(module)
-            .name(c"fs_main"),
-    ];
+    let stage = |stage, name| vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(name);
+    let mut stages = vec![stage(vk::ShaderStageFlags::VERTEX, spec.vertex)];
+    if spec.color.is_some() {
+        stages.push(stage(vk::ShaderStageFlags::FRAGMENT, c"fs_main"));
+    }
 
-    let mut bindings = vec![vk::VertexInputBindingDescription {
-        binding: 0,
-        stride: size_of::<Vertex>() as u32,
-        input_rate: vk::VertexInputRate::VERTEX,
-    }];
+    let mut bindings = Vec::new();
+    let mut attributes = Vec::new();
+    let mut attribute = |location, binding, format, offset| {
+        attributes.push(vk::VertexInputAttributeDescription { location, binding, format, offset });
+    };
     let f3 = vk::Format::R32G32B32_SFLOAT;
     let f4 = vk::Format::R32G32B32A32_SFLOAT;
-    let mut attributes = vec![
-        vk::VertexInputAttributeDescription { location: 0, binding: 0, format: f3, offset: 0 },
-        vk::VertexInputAttributeDescription { location: 1, binding: 0, format: f3, offset: 12 },
-    ];
-    if kind == Kind::Units {
+    // Shadow maps need only where things are, not which way they face or their colour.
+    let positions_only = spec.depth == Depth::WriteBiased;
+    if spec.input != Input::Screen {
+        bindings.push(vk::VertexInputBindingDescription {
+            binding: 0,
+            stride: size_of::<Vertex>() as u32,
+            input_rate: vk::VertexInputRate::VERTEX,
+        });
+        attribute(0, 0, f3, 0);
+        if !positions_only {
+            attribute(1, 0, f3, 12);
+        }
+    }
+    if spec.input == Input::Instanced {
         bindings.push(vk::VertexInputBindingDescription {
             binding: 1,
             stride: size_of::<UnitInstance>() as u32,
             input_rate: vk::VertexInputRate::INSTANCE,
         });
-        attributes.push(vk::VertexInputAttributeDescription { location: 2, binding: 1, format: f4, offset: 0 });
-        attributes.push(vk::VertexInputAttributeDescription { location: 3, binding: 1, format: f4, offset: 16 });
+        attribute(2, 1, f4, 0);
+        if !positions_only {
+            attribute(3, 1, f4, 16);
+        }
     }
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
@@ -79,27 +241,41 @@ pub fn create(
     let input_assembly =
         vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
     let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+    let mut raster = vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::FILL)
-        .cull_mode(vk::CullModeFlags::BACK)
+        .cull_mode(if spec.input == Input::Screen { vk::CullModeFlags::NONE } else { vk::CullModeFlags::BACK })
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .line_width(1.0);
-    let multisample =
-        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    if spec.depth == Depth::WriteBiased {
+        // Negative, because reverse-Z puts nearer at greater depth.
+        raster = raster.depth_bias_enable(true).depth_bias_constant_factor(-2.0).depth_bias_slope_factor(-1.5);
+    }
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(spec.samples);
     // Reverse-Z: near is 1, far is 0, so nearer fragments have greater depth.
     let depth = vk::PipelineDepthStencilStateCreateInfo::default()
-        .depth_test_enable(true)
-        .depth_write_enable(true)
-        .depth_compare_op(vk::CompareOp::GREATER);
-    let blend_attachments =
-        [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)];
+        .depth_test_enable(spec.depth != Depth::None)
+        .depth_write_enable(matches!(spec.depth, Depth::Write | Depth::WriteBiased))
+        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
+    let mut target = vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA);
+    if spec.additive {
+        target = target
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+            .alpha_blend_op(vk::BlendOp::ADD);
+    }
+    let color_formats: Vec<vk::Format> = spec.color.into_iter().collect();
+    let blend_attachments = vec![target; color_formats.len()];
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-    let color_formats = [color_format];
-    let mut rendering = vk::PipelineRenderingCreateInfo::default()
-        .color_attachment_formats(&color_formats)
-        .depth_attachment_format(depth_format);
+    let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_formats);
+    if spec.depth != Depth::None {
+        rendering = rendering.depth_attachment_format(DEPTH_FORMAT);
+    }
     let info = vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
         .vertex_input_state(&vertex_input)
@@ -113,10 +289,9 @@ pub fn create(
         .layout(layout)
         .push_next(&mut rendering);
     // SAFETY: every pointer in `info` outlives the call; the module is destroyed after.
-    let pipeline = unsafe {
+    unsafe {
         let result = device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None);
         device.destroy_shader_module(module, None);
-        result.map_err(|(_, e)| e)?[0]
-    };
-    Ok(pipeline)
+        Ok(result.map_err(|(_, e)| e)?[0])
+    }
 }

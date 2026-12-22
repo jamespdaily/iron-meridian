@@ -19,6 +19,8 @@ fn camera_looking_at(target: Vec3, eye: Vec3) -> SceneView {
         camera_position: eye,
         sun_direction: Vec3::new(0.4, 1.0, 0.3),
         fog_density: 0.0,
+        shadow_range: (5.0, 60.0),
+        time: 0.0,
     }
 }
 
@@ -74,6 +76,53 @@ fn units_behind_the_camera_are_not_drawn_and_the_buffer_grows() {
     r.render(&view, &hidden, None).unwrap();
     r.render(&view, &hidden, None).unwrap(); // both frames in flight grow their buffers
     assert_eq!(r.read_pixels().unwrap(), empty);
+    assert_eq!(r.validation_errors(), 0);
+}
+
+#[test]
+#[ignore = "needs a Vulkan device; CI runs it on lavapipe"]
+fn a_unit_shades_the_ground_away_from_the_sun_and_nowhere_else() {
+    let mut r = renderer();
+    let mut view = camera_looking_at(Vec3::new(16.0, 0.0, 16.0), Vec3::new(16.0, 24.0, 28.0));
+    // Low in the west, so the shadow falls east (+x, to the right on screen).
+    view.sun_direction = Vec3::new(-1.0, 1.0, 0.0);
+    let at = |view: &SceneView, p: Vec3| {
+        let ndc = view.view_proj.project_point3(p);
+        (((ndc.x + 1.0) * 0.5 * W as f32) as u32, ((1.0 - ndc.y) * 0.5 * H as f32) as u32)
+    };
+    // The mean brightness of a few pixels, so the ground's own texture evens out.
+    let brightness = |pixels: &[u8], p: Vec3| {
+        let (x, y) = at(&view, p);
+        let patch = (0..9).flat_map(|i| pixel(pixels, x + i % 3 - 1, y + i / 3 - 1)[..3].to_vec());
+        patch.map(|c| c as f32).sum::<f32>() / 27.0
+    };
+    // 2 m across, 5 m up: its shadow lands 5 m east, out from under it and its occlusion.
+    let unit = UnitInstance { centre: [16.0, 5.0, 16.0], size: 2.0, color: [0.2, 0.2, 0.2, 1.0] };
+    let (shaded, open) = (Vec3::new(21.0, 0.0, 16.0), Vec3::new(11.0, 0.0, 16.0));
+
+    r.render(&view, &[], None).unwrap();
+    let without = r.read_pixels().unwrap();
+    r.render(&view, &[unit], None).unwrap();
+    let with = r.read_pixels().unwrap();
+    let (before, after) = (brightness(&without, shaded), brightness(&with, shaded));
+    assert!(after < before * 0.8, "the shadow darkens the ground: {before} to {after}");
+    let (before, after) = (brightness(&without, open), brightness(&with, open));
+    assert!((after - before).abs() < 4.0, "the sunny side is unchanged: {before} to {after}");
+    assert_eq!(r.validation_errors(), 0);
+}
+
+#[test]
+#[ignore = "needs a Vulkan device; CI runs it on lavapipe"]
+fn reports_gpu_time_for_each_pass_once_a_frame_has_finished() {
+    let mut r = renderer();
+    let view = camera_looking_at(Vec3::new(16.0, 0.0, 16.0), Vec3::new(16.0, 14.0, 30.0));
+    assert!(r.gpu_times().is_empty());
+    // Two frames in flight: the third reads back the first.
+    for _ in 0..3 {
+        r.render(&view, &[], None).unwrap();
+    }
+    let names: Vec<_> = r.gpu_times().iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, ["shadows", "depth", "occlusion", "scene", "bloom", "tone map"]);
     assert_eq!(r.validation_errors(), 0);
 }
 
