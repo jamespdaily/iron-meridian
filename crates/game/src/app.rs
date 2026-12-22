@@ -7,6 +7,7 @@ use im_ecs::Entity;
 use im_game::camera::RtsCamera;
 use im_game::clock::{SimClock, TICK};
 use im_game::debug_ui::{DebugAction, DebugInfo, DebugPanel, HISTORY};
+use im_game::effects::Effects;
 use im_game::models;
 use im_game::pose::Poses;
 use im_game::scene::{TerrainView, building_floor, building_hit, draw_ghost, draw_structures, draw_units, ground_arc};
@@ -15,7 +16,7 @@ use im_render::{DrawList, Renderer, SceneView, Target, UiFrame, egui};
 use im_sim::ai::PushAi;
 use im_sim::{
     BuildingKind, BuildingView, CAPTURE_RADIUS, Command, CommandSchedule, INPUT_DELAY_TICKS, Order, PlayerId,
-    QUEUE_LIMIT, Refusal, ShotView, Snapshot, UnitKind, World,
+    QUEUE_LIMIT, Refusal, Snapshot, UnitKind, World,
 };
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -99,6 +100,7 @@ struct Game {
     prev: Snapshot,
     cur: Snapshot,
     poses: Poses,
+    effects: Effects,
     /// What this frame draws besides the terrain.
     drawn: DrawList,
     /// The middle of each unit as drawn this frame, in the order of `cur.units`.
@@ -140,6 +142,7 @@ impl Game {
             prev: cur.clone(),
             cur,
             poses: Poses::default(),
+            effects: Effects::default(),
             drawn: DrawList::default(),
             centres: Vec::new(),
             selection: Selection::default(),
@@ -188,6 +191,7 @@ impl Game {
         std::mem::swap(&mut self.prev, &mut self.cur);
         self.world.snapshot(&mut self.cur);
         self.poses.advance(&self.prev, &self.cur, Vec2::splat(self.terrain.size() / 2.0));
+        self.effects.advance(&self.prev, &self.cur, &self.poses, &self.terrain, TICK.as_secs_f32());
         if !self.selection.is_empty() {
             let world = &self.world;
             self.selection.retain(|e| world.owner(e).is_some());
@@ -318,7 +322,7 @@ impl Game {
         }
     }
 
-    /// Capture rings, health bars over damaged units and buildings, tracers for this tick's shots, and the
+    /// Capture rings, health bars over damaged units and buildings, and the
     /// end-of-match banner. Units are where they were drawn this frame.
     fn draw_overlay(&self, ctx: &egui::Context, size: Vec2) {
         let ppp = ctx.pixels_per_point();
@@ -373,14 +377,6 @@ impl Game {
                 egui::Color32::from_rgb(210, 70, 50)
             };
             painter.rect_filled(fill, 0.0, colour);
-        }
-        let tracer = egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 220, 150, 170));
-        for ShotView { from, to, .. } in &self.cur.shots {
-            if let (Some(a), Some(b)) =
-                (self.camera.project(Vec3::from(*from), size), self.camera.project(Vec3::from(*to), size))
-            {
-                painter.line_segment([to_points(a), to_points(b)], tracer);
-            }
         }
         if self.world.is_over() {
             let text = match self.world.winner() {
@@ -569,6 +565,7 @@ impl Game {
         let (drawn, centres) = (&mut self.drawn, &mut self.centres);
         draw_units(&self.prev, &self.cur, alpha, &self.poses, &self.terrain, is_selected, drawn, centres);
         draw_structures(&self.cur, &self.terrain, time, is_selected, drawn);
+        self.effects.draw(&self.terrain, (1.0 - alpha) * TICK.as_secs_f32(), drawn);
         self.site = self.pointer.and_then(|(at, size)| self.site_at(at, size));
         if let Some(site) = &self.site {
             let (x, z) = (site.centre.x.to_f32(), site.centre.y.to_f32());
@@ -599,6 +596,7 @@ impl Game {
             tick_ms: self.tick_ms,
             tick: self.world.tick(),
             units: self.cur.units.len(),
+            particles: self.effects.particle_count(),
             selected: self.selection.units().len(),
             state_hash,
             gpu: renderer.gpu_name(),
@@ -661,7 +659,7 @@ fn draw_drag_box(ctx: &egui::Context, a: Vec2, b: Vec2) {
 /// Draws one frame, with the UI from `output` on top.
 fn draw(
     renderer: &mut Renderer,
-    game: &Game,
+    game: &mut Game,
     view: &SceneView,
     ctx: &egui::Context,
     mut output: egui::FullOutput,
@@ -675,7 +673,7 @@ fn draw(
         textures_delta: &mut output.textures_delta,
         pixels_per_point: output.pixels_per_point,
     };
-    renderer.render(view, &game.drawn, Some(ui))
+    renderer.render(view, &mut game.drawn, Some(ui))
 }
 
 /// Runs `options.ticks` ticks, renders one frame offscreen and writes it as a PNG.

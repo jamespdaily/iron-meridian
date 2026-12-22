@@ -40,6 +40,8 @@ struct Track {
 #[derive(Default)]
 pub struct Poses {
     tracks: HashMap<Entity, Track>,
+    /// How units that died in the last tick stood.
+    lost: HashMap<Entity, Pose>,
 }
 
 /// The heading that looks along `d`, given as (x, z).
@@ -86,7 +88,14 @@ impl Poses {
                 track.cur.aim = heading_of(ground(shot.to) - ground(shot.from));
             }
         }
-        self.tracks.retain(|_, t| t.tick == cur.tick);
+        self.lost.clear();
+        self.tracks.retain(|e, t| {
+            let alive = t.tick == cur.tick;
+            if !alive {
+                self.lost.insert(*e, t.cur);
+            }
+            alive
+        });
     }
 
     fn advance_unit(&mut self, unit: &UnitView, moved: Vec2, middle: Vec2, tick: u64) {
@@ -114,6 +123,11 @@ impl Poses {
         }
         pose.stride += (if moving { 1.0 } else { 0.0 } - pose.stride) * 0.35;
         pose.recoil *= RECOIL_LEFT;
+    }
+
+    /// How a unit that died in the last tick stood.
+    pub fn last_of(&self, unit: Entity) -> Pose {
+        self.lost.get(&unit).copied().unwrap_or_default()
     }
 
     /// A unit's pose `alpha` (0 to 1) of the way through the current tick.

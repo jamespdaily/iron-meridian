@@ -6,10 +6,11 @@
 //! and two frames in flight.
 //!
 //! A frame is lit in linear HDR: sun shadows, a depth prepass, ambient
-//! occlusion from it, the lit scene with four samples a pixel, bloom, then
-//! tone mapping to the screen with the UI on top.
+//! occlusion from it, the lit scene with four samples a pixel, smoke and fire,
+//! bloom, then tone mapping to the screen with the UI on top.
 
 mod context;
+mod effects;
 pub mod graph;
 pub mod mesh;
 mod pipeline;
@@ -20,6 +21,7 @@ mod swapchain;
 mod targets;
 mod timing;
 
+pub use effects::{Light, Mark, Particle};
 pub use mesh::{DrawList, MeshData, ModelInstance, ModelMesh, ModelVertex, Vertex};
 pub use renderer::{Renderer, SceneView, Target, UiFrame};
 pub use timing::PassTime;

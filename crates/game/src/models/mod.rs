@@ -7,6 +7,7 @@ mod bloc;
 mod field;
 pub mod kit;
 
+use glam::Vec3;
 use im_render::ModelMesh;
 use im_sim::BuildingKind;
 
@@ -92,6 +93,26 @@ pub fn building_height(kind: BuildingKind) -> f32 {
     }
 }
 
+/// Where a tank's gun ends when it is level, turned with the turret, from the hull's origin.
+pub const TANK_MUZZLE: Vec3 = Vec3::new(0.0, 1.64, 2.45);
+pub const SOLDIER_MUZZLE: Vec3 = Vec3::new(0.02, 1.22, 1.15);
+pub const TANK_EXHAUSTS: [Vec3; 2] = [Vec3::new(0.42, 1.78, -1.38), Vec3::new(-0.42, 1.78, -1.38)];
+pub const TRUCK_EXHAUST: [Vec3; 1] = [Vec3::new(0.44, 1.98, -0.03)];
+/// The top of the refinery's flare stack.
+pub const FLARE: Vec3 = Vec3::new(3.4, 7.7, 0.35);
+
+/// The mouths of a building's chimneys.
+pub fn chimneys(kind: BuildingKind) -> &'static [Vec3] {
+    const HQ: [Vec3; 2] = [Vec3::new(2.35, 7.6, -3.2), Vec3::new(-2.35, 7.6, -3.2)];
+    const REFINERY: [Vec3; 1] = [Vec3::new(2.9, 7.3, -2.5)];
+    const FACTORY: [Vec3; 2] = [Vec3::new(-2.5, 9.2, -3.05), Vec3::new(-1.25, 8.4, -3.05)];
+    match kind {
+        BuildingKind::Hq => &HQ,
+        BuildingKind::Refinery => &REFINERY,
+        BuildingKind::Factory => &FACTORY,
+    }
+}
+
 /// To the very top, chimneys and masts included.
 pub fn building_full_height(kind: BuildingKind) -> f32 {
     match kind {
@@ -104,7 +125,6 @@ pub fn building_full_height(kind: BuildingKind) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::Vec3;
 
     fn bounds(m: &ModelMesh) -> (Vec3, Vec3) {
         let points = m.vertices.iter().map(|v| Vec3::from(v.position));

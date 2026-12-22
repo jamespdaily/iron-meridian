@@ -5,8 +5,11 @@
 //! `cargo test -p im-render -- --ignored`.
 
 use glam::camera::rh::{proj::directx, view};
-use glam::{Affine3A, Quat, Vec3};
-use im_render::{DrawList, ModelInstance, ModelMesh, ModelVertex, Renderer, SceneView, Target, UiFrame, egui, mesh};
+use glam::{Affine3A, Mat4, Quat, Vec3};
+use im_render::{
+    DrawList, Light, Mark, ModelInstance, ModelMesh, ModelVertex, Particle, Renderer, SceneView, Target, UiFrame, egui,
+    mesh,
+};
 
 const W: u32 = 160;
 const H: u32 = 120;
@@ -68,9 +71,9 @@ fn renderer() -> Renderer {
 fn draws_terrain_and_a_unit_with_no_validation_errors() {
     let mut r = renderer();
     let view = camera_looking_at(Vec3::new(16.0, 0.0, 16.0), Vec3::new(16.0, 14.0, 30.0));
-    let red_unit = boxes([(Vec3::new(16.0, 1.5, 16.0), 3.0, [0.8, 0.05, 0.03])]);
+    let mut red_unit = boxes([(Vec3::new(16.0, 1.5, 16.0), 3.0, [0.8, 0.05, 0.03])]);
 
-    r.render(&view, &red_unit, None).unwrap();
+    r.render(&view, &mut red_unit, None).unwrap();
     let pixels = r.read_pixels().unwrap();
     assert_eq!(pixels.len(), (W * H * 4) as usize);
 
@@ -89,13 +92,13 @@ fn draws_terrain_and_a_unit_with_no_validation_errors() {
 fn units_behind_the_camera_are_not_drawn_and_the_buffer_grows() {
     let mut r = renderer();
     let view = camera_looking_at(Vec3::new(16.0, 0.0, 16.0), Vec3::new(16.0, 14.0, 30.0));
-    r.render(&view, &DrawList::default(), None).unwrap();
+    r.render(&view, &mut DrawList::default(), None).unwrap();
     let empty = r.read_pixels().unwrap();
 
     // 5,000 units behind the camera: more than the initial instance buffer holds.
-    let hidden = boxes((0..5_000).map(|i| (Vec3::new(i as f32 * 0.01, 1.0, 200.0), 1.0, [0.0, 0.0, 1.0])));
-    r.render(&view, &hidden, None).unwrap();
-    r.render(&view, &hidden, None).unwrap(); // both frames in flight grow their buffers
+    let mut hidden = boxes((0..5_000).map(|i| (Vec3::new(i as f32 * 0.01, 1.0, 200.0), 1.0, [0.0, 0.0, 1.0])));
+    r.render(&view, &mut hidden, None).unwrap();
+    r.render(&view, &mut hidden, None).unwrap(); // both frames in flight grow their buffers
     assert_eq!(r.read_pixels().unwrap(), empty);
     assert_eq!(r.validation_errors(), 0);
 }
@@ -118,12 +121,12 @@ fn a_unit_shades_the_ground_away_from_the_sun_and_nowhere_else() {
         patch.map(|c| c as f32).sum::<f32>() / 27.0
     };
     // 2 m across, 5 m up: its shadow lands 5 m east, out from under it and its occlusion.
-    let unit = boxes([(Vec3::new(16.0, 5.0, 16.0), 2.0, [0.2; 3])]);
+    let mut unit = boxes([(Vec3::new(16.0, 5.0, 16.0), 2.0, [0.2; 3])]);
     let (shaded, open) = (Vec3::new(21.0, 0.0, 16.0), Vec3::new(11.0, 0.0, 16.0));
 
-    r.render(&view, &DrawList::default(), None).unwrap();
+    r.render(&view, &mut DrawList::default(), None).unwrap();
     let without = r.read_pixels().unwrap();
-    r.render(&view, &unit, None).unwrap();
+    r.render(&view, &mut unit, None).unwrap();
     let with = r.read_pixels().unwrap();
     let (before, after) = (brightness(&without, shaded), brightness(&with, shaded));
     assert!(after < before * 0.8, "the shadow darkens the ground: {before} to {after}");
@@ -140,10 +143,10 @@ fn reports_gpu_time_for_each_pass_once_a_frame_has_finished() {
     assert!(r.gpu_times().is_empty());
     // Two frames in flight: the third reads back the first.
     for _ in 0..3 {
-        r.render(&view, &DrawList::default(), None).unwrap();
+        r.render(&view, &mut DrawList::default(), None).unwrap();
     }
     let names: Vec<_> = r.gpu_times().iter().map(|(name, _)| *name).collect();
-    assert_eq!(names, ["shadows", "depth", "occlusion", "scene", "bloom", "tone map"]);
+    assert_eq!(names, ["marks", "shadows", "depth", "occlusion", "scene", "bloom", "tone map"]);
     assert_eq!(r.validation_errors(), 0);
 }
 
@@ -180,15 +183,123 @@ fn draws_the_ui_over_the_scene_across_frames() {
             textures_delta: &mut out.textures_delta,
             pixels_per_point: out.pixels_per_point,
         };
-        r.render(&view, &DrawList::default(), Some(ui)).unwrap();
+        r.render(&view, &mut DrawList::default(), Some(ui)).unwrap();
     }
     let pixels = r.read_pixels().unwrap();
-    assert_eq!(pixels_at(&pixels, 10, 10), [255, 0, 255, 255], "the UI square is drawn on top");
-    let [cr, cg, cb, _] = pixels_at(&pixels, W / 2, H - 2);
+    assert_eq!(pixel(&pixels, 10, 10), [255, 0, 255, 255], "the UI square is drawn on top");
+    let [cr, cg, cb, _] = pixel(&pixels, W / 2, H - 2);
     assert!(!(cr > 200 && cg < 50 && cb > 200), "the scene shows outside the UI");
     assert_eq!(r.validation_errors(), 0);
 }
 
-fn pixels_at(pixels: &[u8], x: u32, y: u32) -> [u8; 4] {
-    pixel(pixels, x, y)
+/// Mean brightness of the pixels around where `p` shows.
+fn brightness(pixels: &[u8], view: &SceneView, p: Vec3) -> f32 {
+    let ndc = view.view_proj.project_point3(p);
+    let (x, y) = (((ndc.x + 1.0) * 0.5 * W as f32) as u32, ((1.0 - ndc.y) * 0.5 * H as f32) as u32);
+    let patch = (0..9).flat_map(|i| pixel(pixels, x + i % 3 - 1, y + i / 3 - 1)[..3].to_vec());
+    patch.map(|c| c as f32).sum::<f32>() / 27.0
+}
+
+fn smoke(at: Vec3) -> Particle {
+    Particle {
+        position: at.to_array(),
+        radius: 1.5,
+        reach: [0.0; 3],
+        turn: 0.0,
+        color: [0.0; 3],
+        opacity: 1.0,
+        heat: 0.0,
+        age: 0.0,
+        seed: 0.0,
+        glow: 0.0,
+    }
+}
+
+#[test]
+#[ignore = "needs a Vulkan device; CI runs it on lavapipe"]
+fn smoke_hides_what_is_behind_it_but_not_what_is_in_front() {
+    let mut r = renderer();
+    let middle = Vec3::new(16.0, 2.0, 16.0);
+    let view = camera_looking_at(middle, Vec3::new(16.0, 14.0, 30.0));
+    let mut look = |scene: &mut DrawList| {
+        r.render(&view, scene, None).unwrap();
+        let seen = brightness(&r.read_pixels().unwrap(), &view, middle);
+        assert_eq!(r.validation_errors(), 0);
+        seen
+    };
+    let towards = (view.camera_position - middle).normalize();
+    let unit = || boxes([(middle, 2.0, [0.7; 3])]);
+    let bare = look(&mut unit());
+    let mut veiled = unit();
+    veiled.particles.push(smoke(middle + towards * 4.0));
+    let mut behind = unit();
+    behind.particles.push(smoke(middle - towards * 4.0));
+    let (veiled, behind) = (look(&mut veiled), look(&mut behind));
+    assert!(veiled < bare * 0.75, "smoke in front darkens it: {bare} to {veiled}");
+    assert!((behind - bare).abs() < 3.0, "smoke behind does not show: {bare} to {behind}");
+}
+
+#[test]
+#[ignore = "needs a Vulkan device; CI runs it on lavapipe"]
+fn a_light_reaches_the_ground_near_it_and_no_further_than_its_radius() {
+    let mut r = renderer();
+    let mut view = camera_looking_at(Vec3::new(16.0, 0.0, 16.0), Vec3::new(16.0, 24.0, 28.0));
+    view.sun_direction = Vec3::new(-1.0, 0.15, 0.0); // dusk, so it shows
+    let (near, far) = (Vec3::new(14.0, 0.0, 16.0), Vec3::new(24.0, 0.0, 16.0));
+    r.render(&view, &mut DrawList::default(), None).unwrap();
+    let before = r.read_pixels().unwrap();
+    let mut lit = DrawList::default();
+    lit.lights.push(Light::new([14.0, 1.5, 16.0], 6.0, [24.0, 12.0, 4.0]));
+    r.render(&view, &mut lit, None).unwrap();
+    let after = r.read_pixels().unwrap();
+    let at = |pixels: &[u8], p| brightness(pixels, &view, p);
+    assert!(at(&after, near) > at(&before, near) + 15.0, "{} to {}", at(&before, near), at(&after, near));
+    assert!((at(&after, far) - at(&before, far)).abs() < 3.0, "{} to {}", at(&before, far), at(&after, far));
+    assert_eq!(r.validation_errors(), 0);
+}
+
+#[test]
+#[ignore = "needs a Vulkan device; CI runs it on lavapipe"]
+fn a_scorch_lands_where_it_is_put_and_stays() {
+    let mut r = renderer();
+    let view = camera_looking_at(Vec3::new(16.0, 0.0, 16.0), Vec3::new(16.0, 24.0, 28.0));
+    // Off centre both ways, so a flipped axis would show.
+    let (burnt, clean) = (Vec3::new(12.0, 0.0, 13.0), Vec3::new(20.0, 0.0, 19.0));
+    r.render(&view, &mut DrawList::default(), None).unwrap();
+    let before = r.read_pixels().unwrap();
+    let mut scene = DrawList::default();
+    let (half, seed) = ([3.0; 2], 0.0);
+    scene.marks.push(Mark { centre: [burnt.x, burnt.z], half, heading: 0.0, strength: 1.0, seed, track: 0.0 });
+    r.render(&view, &mut scene, None).unwrap();
+    assert!(scene.marks.is_empty(), "drawn marks are taken");
+    for _ in 0..3 {
+        r.render(&view, &mut scene, None).unwrap();
+    }
+    let after = r.read_pixels().unwrap();
+    let at = |pixels: &[u8], p| brightness(pixels, &view, p);
+    assert!(at(&after, burnt) < at(&before, burnt) * 0.7, "{} to {}", at(&before, burnt), at(&after, burnt));
+    assert!((at(&after, clean) - at(&before, clean)).abs() < 3.0);
+    assert_eq!(r.validation_errors(), 0);
+}
+
+/// Seen from the sun's own direction, rounding takes a cosine past 1. That once
+/// made one pixel NaN, and bloom spread it into a black block.
+#[test]
+#[ignore = "needs a Vulkan device; CI runs it on lavapipe"]
+fn looking_straight_down_the_sunlight_leaves_no_black_pixels() {
+    let mut r = renderer();
+    let middle = Vec3::new(16.0, 0.0, 16.0);
+    let sun = Vec3::new(0.4, 1.0, 0.3).normalize();
+    // The very middle of the picture is where four pixels meet; this puts it in one.
+    let half_a_pixel = Mat4::from_translation(Vec3::new(1.0 / W as f32, -1.0 / H as f32, 0.0));
+    for step in 0..40 {
+        let sunward = middle + sun * (12.0 + step as f32 * 0.37);
+        let view = camera_looking_at(middle, sunward);
+        let view = SceneView { sun_direction: sun, view_proj: half_a_pixel * view.view_proj, ..view };
+        r.render(&view, &mut DrawList::default(), None).unwrap();
+        let pixels = r.read_pixels().unwrap();
+        let black = pixels.chunks(4).filter(|p| p[..3] == [0; 3]).count();
+        assert_eq!(black, 0, "from {sunward}");
+    }
+    assert_eq!(r.validation_errors(), 0);
 }

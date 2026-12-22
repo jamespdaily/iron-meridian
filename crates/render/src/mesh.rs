@@ -1,5 +1,6 @@
 //! CPU-side mesh data, built here and uploaded once by the renderer.
 
+use crate::effects::{Light, Mark, Particle};
 use bytemuck::{Pod, Zeroable};
 use glam::{Affine3A, Mat4, Vec3};
 
@@ -72,6 +73,13 @@ impl ModelInstance {
 /// Everything to draw this frame but the terrain, grouped by model.
 #[derive(Clone, Debug, Default)]
 pub struct DrawList {
+    /// Smoke, fire and sparks, in any order.
+    pub particles: Vec<Particle>,
+    /// Fires and flashes; past a limit only the brightest are drawn.
+    pub lights: Vec<Light>,
+    /// New marks on the ground. The renderer takes them as it draws them, and
+    /// `clear` leaves them, so none is lost if a frame is skipped.
+    pub marks: Vec<Mark>,
     by_model: Vec<Vec<ModelInstance>>,
 }
 
@@ -79,6 +87,8 @@ impl DrawList {
     /// Empties the list, keeping its memory for the next frame.
     pub fn clear(&mut self) {
         self.by_model.iter_mut().for_each(Vec::clear);
+        self.particles.clear();
+        self.lights.clear();
     }
 
     /// Adds a copy of the model at `model` in the list the renderer was given.
@@ -95,6 +105,7 @@ impl DrawList {
         &self.by_model
     }
 
+    /// How many copies of models there are.
     pub fn len(&self) -> usize {
         self.by_model.iter().map(Vec::len).sum()
     }

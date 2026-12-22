@@ -1,11 +1,12 @@
 use crate::context::Context;
+use crate::effects::{self, Light, MAX_LIGHTS, Mark, Particle};
 use crate::graph::{FrameGraph, ImageId, Plan, Start, Usage};
 use crate::mesh::{DrawList, MeshData, ModelInstance, ModelMesh};
 use crate::pipeline::{PUSH_STAGES, Pipelines, Solid};
 use crate::resources::{Buffer, Image, ImageInfo, one_time_submit};
 use crate::shadow::{self, ATLAS_SIZE, CASCADE_SIZE, CASCADES};
 use crate::swapchain::Swapchain;
-use crate::targets::{DEPTH_FORMAT, Targets};
+use crate::targets::{DEPTH_FORMAT, MARKS_FORMAT, Targets};
 use crate::timing::{PassTime, Timer};
 use anyhow::{Result, bail};
 use ash::vk;
@@ -17,6 +18,8 @@ use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const FRAMES_IN_FLIGHT: usize = 2;
+/// Texels along each side of the map of marks: an eighth of a metre on a 512 m map.
+const MARKS_SIZE: u32 = 4096;
 const OFFSCREEN_FORMAT: vk::Format = vk::Format::R8G8B8A8_SRGB;
 
 /// Where frames go.
@@ -69,10 +72,15 @@ struct FrameUniforms {
     sun_dir: Vec4,
     camera_pos: Vec4,
     screen: Vec4,
+    map: Vec4,
+    lights: [Light; MAX_LIGHTS],
 }
 
 impl FrameUniforms {
-    fn new(view: &SceneView, extent: vk::Extent2D) -> FrameUniforms {
+    /// `lights` are at most [`MAX_LIGHTS`]; `map_size` is the side of the map in metres.
+    fn new(view: &SceneView, extent: vk::Extent2D, map_size: f32, lights: &[Light]) -> FrameUniforms {
+        let mut lit = [Light::zeroed(); MAX_LIGHTS];
+        lit[..lights.len()].copy_from_slice(lights);
         let sun = view.sun_direction.normalize();
         let cascades = shadow::fit(view.view_proj, sun, view.shadow_range);
         let (width, height) = (extent.width as f32, extent.height as f32);
@@ -83,9 +91,11 @@ impl FrameUniforms {
             inv_view_proj_relative: (view.view_proj * Mat4::from_translation(view.camera_position)).inverse(),
             cascades: cascades.view_proj,
             cascade_texel: cascades.texel,
-            sun_dir: sun.extend(0.0),
+            sun_dir: sun.extend(lights.len() as f32),
             camera_pos: view.camera_position.extend(view.fog_density),
             screen: Vec4::new(width, height, focal * height / 2.0, view.time),
+            map: Vec4::new(1.0 / map_size, 0.0, 0.0, 0.0),
+            lights: lit,
         }
     }
 }
@@ -125,6 +135,8 @@ struct Frame {
     in_flight: vk::Fence,
     image_available: vk::Semaphore,
     instances: Buffer,
+    particles: Buffer,
+    marks: Buffer,
     uniforms: Buffer,
     sets: Sets,
     timer: Timer,
@@ -145,14 +157,25 @@ struct Sets {
     tonemap: vk::DescriptorSet,
 }
 
+/// How much there is to draw besides models.
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    particles: u32,
+    marks: u32,
+}
+
 /// The passes of a frame, in the order the graph runs them.
 #[derive(Clone, Copy)]
 enum Pass {
+    /// Stamps new marks into the ground's map of them.
+    Marks,
     Shadows,
     Depth,
     Occlusion,
     OcclusionBlur,
     Scene,
+    /// Smoke and fire over the scene.
+    Effects,
     /// Fills this bloom level from the one above it.
     BloomDown(usize),
     /// Adds the level below onto this one.
@@ -176,6 +199,12 @@ pub struct Renderer {
     output: Option<Output>,
     targets: Option<Targets>,
     shadow_atlas: Option<Image>,
+    /// Marks on the ground, kept from frame to frame.
+    ground_marks: Option<Image>,
+    /// Whether `ground_marks` has been wiped clean for its first use.
+    marks_ready: bool,
+    /// The side of the map, metres.
+    map_size: f32,
     pipelines: Pipelines,
     descriptors: vk::DescriptorPool,
     linear_clamp: vk::Sampler,
@@ -185,6 +214,7 @@ pub struct Renderer {
     models: Option<GpuModels>,
     /// This frame's draws; empty models are left out.
     batches: Vec<Batch>,
+    counts: Counts,
     frames: Vec<Frame>,
     frame_index: usize,
     ctx: Context,
@@ -246,6 +276,18 @@ impl Renderer {
                 samples: vk::SampleCountFlags::TYPE_1,
             },
         )?;
+        let ground_marks = Image::new(
+            device,
+            allocator_ref,
+            &ImageInfo {
+                name: "ground marks",
+                format: MARKS_FORMAT,
+                extent: vk::Extent2D { width: MARKS_SIZE, height: MARKS_SIZE },
+                usage: vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                samples: vk::SampleCountFlags::TYPE_1,
+            },
+        )?;
+        let map_size = terrain.vertices.iter().map(|v| v.position[0]).fold(1.0, f32::max);
         let pipelines = Pipelines::new(device, color_format)?;
         let sampler = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
@@ -277,7 +319,9 @@ impl Renderer {
                 let sem = device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
                 (pool, cmd, fence, sem)
             };
-            let instances = instance_buffer(device, allocator_ref, i, 1024)?;
+            let instances = instance_buffer::<ModelInstance>(device, allocator_ref, "models", 1024)?;
+            let particles = instance_buffer::<Particle>(device, allocator_ref, "particles", 1024)?;
+            let marks = instance_buffer::<Mark>(device, allocator_ref, "marks", 64)?;
             let uniforms = Buffer::new(
                 device,
                 allocator_ref,
@@ -292,6 +336,8 @@ impl Renderer {
                 in_flight,
                 image_available,
                 instances,
+                particles,
+                marks,
                 uniforms,
                 sets: Sets::default(),
                 timer: Timer::new(device, ctx.timestamp_period.is_some())?,
@@ -332,6 +378,9 @@ impl Renderer {
             output: Some(output),
             targets: Some(targets),
             shadow_atlas: Some(shadow_atlas),
+            ground_marks: Some(ground_marks),
+            marks_ready: false,
+            map_size,
             pipelines,
             descriptors,
             linear_clamp,
@@ -340,6 +389,7 @@ impl Renderer {
             terrain: Some(terrain_mesh),
             models: Some(models),
             batches: Vec::new(),
+            counts: Counts::default(),
             frames,
             frame_index: 0,
             ctx,
@@ -353,26 +403,30 @@ impl Renderer {
         let device = &self.ctx.device;
         let targets = self.targets.as_ref().expect("targets exist");
         let atlas = self.shadow_atlas.as_ref().expect("shadow atlas exists").view;
+        let marks = self.ground_marks.as_ref().expect("ground marks exist").view;
         let (scene, screen) = (self.pipelines.scene.set, self.pipelines.screen.set);
         // SAFETY: the caller guarantees the sets are idle; the pool holds enough for every frame.
         unsafe { device.reset_descriptor_pool(self.descriptors, vk::DescriptorPoolResetFlags::empty())? };
         for frame in &mut self.frames {
-            let set = |layout, bindings: [Binding; 3]| {
+            let set = |layout, bindings: &[Binding]| {
                 write_set(device, self.descriptors, layout, frame.uniforms.handle, bindings)
             };
             // Passes that read one image have it in both slots.
             let screen_set = |a: vk::ImageView, b: vk::ImageView| {
-                set(screen, [Binding::Image(a), Binding::Image(b), Binding::Sampler(self.linear_clamp)])
+                set(screen, &[Binding::Image(a), Binding::Image(b), Binding::Sampler(self.linear_clamp)])
             };
             let (depth, light) = (targets.depth.view, targets.color.view);
             let raw = targets.occlusion_raw.view;
             frame.sets = Sets {
                 scene: set(
                     scene,
-                    [
+                    &[
                         Binding::Image(atlas),
                         Binding::Sampler(self.shadow_sampler),
                         Binding::Image(targets.occlusion.view),
+                        Binding::Image(marks),
+                        Binding::Sampler(self.linear_clamp),
+                        Binding::Image(depth),
                     ],
                 )?,
                 ao: screen_set(depth, depth)?,
@@ -420,7 +474,7 @@ impl Renderer {
 
     /// Draws one frame. In a window it returns once the frame is queued for
     /// presentation; offscreen, once the GPU has finished it.
-    pub fn render(&mut self, view: &SceneView, scene: &DrawList, ui: Option<UiFrame>) -> Result<()> {
+    pub fn render(&mut self, view: &SceneView, scene: &mut DrawList, ui: Option<UiFrame>) -> Result<()> {
         profiling::scope!("render");
         if self.rebuild_swapchain_if_stale()? {
             return Ok(());
@@ -485,7 +539,13 @@ impl Renderer {
         // SAFETY: the frame's previous submission has completed (fence above).
         unsafe { device.reset_fences(&[fence])? };
 
-        self.ensure_instance_capacity(frame_index, scene.len())?;
+        effects::brightest(&mut scene.lights);
+        effects::sort_back_to_front(&mut scene.particles, view.camera_position);
+        self.reserve(frame_index, scene)?;
+        self.frames[frame_index].particles.write(&scene.particles);
+        self.frames[frame_index].marks.write(&scene.marks);
+        self.counts = Counts { particles: scene.particles.len() as u32, marks: scene.marks.len() as u32 };
+        scene.marks.clear();
         self.batches.clear();
         let mut first = 0;
         for (model, copies) in scene.by_model().iter().enumerate().filter(|(_, c)| !c.is_empty()) {
@@ -494,9 +554,10 @@ impl Renderer {
             first += copies.len();
         }
 
-        self.frames[frame_index].uniforms.write(&[FrameUniforms::new(view, extent)]);
+        self.frames[frame_index].uniforms.write(&[FrameUniforms::new(view, extent, self.map_size, &scene.lights)]);
         let output = OutputImage { image, view: view_handle, extent, present: image_index.is_some() };
         self.record(frame_index, &output, ui.as_ref())?;
+        self.marks_ready = true;
         if let Some(ui) = &mut ui {
             self.frames[frame_index].textures_to_free.extend(ui.textures_delta.free.drain());
         }
@@ -546,13 +607,13 @@ impl Renderer {
 
     /// Declares the frame's passes to a graph, in order.
     fn plan(&self, output: &OutputImage, has_ui: bool) -> (Plan, Vec<Pass>) {
-        use Usage::{ColorAttachment, DepthAttachment, DepthResolve, Sampled};
+        use Usage::{ColorAttachment, DepthAttachment, DepthResolve, Sampled, SampledByVertex};
         let targets = self.targets.as_ref().expect("targets exist");
         let mut graph = FrameGraph::new();
         // One set of images serves both frames in flight; the graph orders their use.
         let mut target =
             |name, image: &Image, last| graph.import(name, image.handle, image.aspect, Start::Discard { last }, None);
-        let atlas = target("shadow atlas", self.shadow_atlas.as_ref().expect("shadow atlas exists"), Sampled);
+        let atlas = target("shadow atlas", self.shadow_atlas.as_ref().expect("shadow atlas exists"), SampledByVertex);
         let depth_msaa = target("depth (4 samples)", &targets.depth_msaa, DepthAttachment);
         let depth = target("depth", &targets.depth, Sampled);
         let raw = target("occlusion (raw)", &targets.occlusion_raw, Sampled);
@@ -560,6 +621,9 @@ impl Renderer {
         let light_msaa = target("light (4 samples)", &targets.color_msaa, ColorAttachment);
         let light = target("light", &targets.color, Sampled);
         let bloom: Vec<_> = targets.bloom.iter().map(|b| target("bloom", b, Sampled)).collect();
+        let marks = self.ground_marks.as_ref().expect("ground marks exist");
+        let start = if self.marks_ready { Start::Keep { last: Sampled } } else { Start::Discard { last: Sampled } };
+        let marks = graph.import("ground marks", marks.handle, marks.aspect, start, None);
         let finish = if output.present { Usage::Present } else { Usage::TransferSrc };
         let color = graph.import(
             "colour",
@@ -574,6 +638,9 @@ impl Renderer {
             graph.pass(name, uses);
             passes.push(kind);
         };
+        if self.counts.marks > 0 || !self.marks_ready {
+            pass(Pass::Marks, "marks", &[(marks, ColorAttachment)]);
+        }
         pass(Pass::Shadows, "shadows", &[(atlas, DepthAttachment)]);
         pass(Pass::Depth, "depth", &[(depth_msaa, DepthResolve), (depth, DepthResolve)]);
         pass(Pass::Occlusion, "occlusion", &[(depth, Sampled), (raw, ColorAttachment)]);
@@ -584,11 +651,15 @@ impl Renderer {
             &[
                 (atlas, Sampled),
                 (occlusion, Sampled),
+                (marks, Sampled),
                 (depth_msaa, DepthAttachment),
                 (light_msaa, ColorAttachment),
                 (light, ColorAttachment),
             ],
         );
+        if self.counts.particles > 0 {
+            pass(Pass::Effects, "effects", &[(atlas, SampledByVertex), (depth, Sampled), (light, ColorAttachment)]);
+        }
         for level in 0..bloom.len() {
             let source = if level == 0 { light } else { bloom[level - 1] };
             pass(Pass::BloomDown(level), "bloom", &[(source, Sampled), (bloom[level], ColorAttachment)]);
@@ -656,6 +727,18 @@ impl Renderer {
         // SAFETY: the command buffer is recording, and every handle recorded here is live until its fence signals.
         unsafe {
             match pass {
+                Pass::Marks => {
+                    let target = self.ground_marks.as_ref().expect("ground marks exist");
+                    let load = if self.marks_ready { Load::LOAD } else { Load::CLEAR };
+                    begin_rendering(device, cmd, target.extent, &[attachment(target.view, load)], None);
+                    self.draw_quads(cmd, frame, pipelines.marks, &frame.marks, self.counts.marks);
+                    device.cmd_end_rendering(cmd);
+                }
+                Pass::Effects => {
+                    begin_rendering(device, cmd, output.extent, &[attachment(targets.color.view, Load::LOAD)], None);
+                    self.draw_quads(cmd, frame, pipelines.particles, &frame.particles, self.counts.particles);
+                    device.cmd_end_rendering(cmd);
+                }
                 Pass::Shadows => {
                     let atlas = self.shadow_atlas.as_ref().expect("shadow atlas exists");
                     let depth =
@@ -751,6 +834,24 @@ impl Renderer {
                 let r = models.ranges[b.model];
                 device.cmd_draw_indexed(cmd, r.index_count, b.count, r.first_index, r.first_vertex, b.first);
             }
+        }
+    }
+
+    /// Draws `count` quads, one per instance in `instances`.
+    fn draw_quads(
+        &self,
+        cmd: vk::CommandBuffer,
+        frame: &Frame,
+        pipeline: vk::Pipeline,
+        instances: &Buffer,
+        count: u32,
+    ) {
+        self.bind(cmd, self.pipelines.scene.layout, frame.sets.scene);
+        // SAFETY: called inside a pass with matching attachments, with a live buffer of at least `count` instances.
+        unsafe {
+            self.ctx.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            self.ctx.device.cmd_bind_vertex_buffers(cmd, 0, &[instances.handle], &[0]);
+            self.ctx.device.cmd_draw(cmd, 6, count, 0, 0);
         }
     }
 
@@ -852,18 +953,15 @@ impl Renderer {
         Ok(false)
     }
 
-    fn ensure_instance_capacity(&mut self, frame_index: usize, count: usize) -> Result<()> {
-        let needed = (count * size_of::<ModelInstance>()) as u64;
-        if self.frames[frame_index].instances.size >= needed {
-            return Ok(());
-        }
+    /// Makes a frame's instance buffers big enough for `scene`. Its fence must have been waited on.
+    fn reserve(&mut self, frame_index: usize, scene: &DrawList) -> Result<()> {
         let device = self.ctx.device.clone();
-        let capacity = count.next_power_of_two();
-        let new = instance_buffer(&device, &mut self.allocator(), frame_index, capacity)?;
-        // The frame's fence was waited on, so the GPU is done with the old buffer.
-        let old = std::mem::replace(&mut self.frames[frame_index].instances, new);
-        old.destroy(&device, &mut self.allocator());
-        Ok(())
+        let shared = self.allocator.clone().expect("allocator exists until drop");
+        let mut allocator = shared.lock().expect("allocator lock");
+        let frame = &mut self.frames[frame_index];
+        grow::<ModelInstance>(&device, &mut allocator, &mut frame.instances, "models", scene.len())?;
+        grow::<Particle>(&device, &mut allocator, &mut frame.particles, "particles", scene.particles.len())?;
+        grow::<Mark>(&device, &mut allocator, &mut frame.marks, "marks", scene.marks.len())
     }
 }
 
@@ -892,6 +990,8 @@ impl Drop for Renderer {
                 device.destroy_command_pool(frame.pool, None);
                 frame.timer.destroy(device);
                 frame.instances.destroy(device, allocator);
+                frame.particles.destroy(device, allocator);
+                frame.marks.destroy(device, allocator);
                 frame.uniforms.destroy(device, allocator);
             }
             if let Some(mesh) = self.terrain.take() {
@@ -909,8 +1009,8 @@ impl Drop for Renderer {
             if let Some(targets) = self.targets.take() {
                 targets.destroy(device, allocator);
             }
-            if let Some(atlas) = self.shadow_atlas.take() {
-                atlas.destroy(device, allocator);
+            for image in [self.shadow_atlas.take(), self.ground_marks.take()].into_iter().flatten() {
+                image.destroy(device, allocator);
             }
             match self.output.take() {
                 Some(Output::Swapchain { swapchain, .. }) => swapchain.destroy(device),
@@ -948,8 +1048,8 @@ fn descriptor_pool(device: &ash::Device) -> Result<vk::DescriptorPool> {
     const SETS: u32 = 16 * FRAMES_IN_FLIGHT as u32;
     let sizes = [
         vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: SETS },
-        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: SETS * 2 },
-        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: SETS },
+        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: SETS * 4 },
+        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: SETS * 2 },
     ];
     let info = vk::DescriptorPoolCreateInfo::default().max_sets(SETS).pool_sizes(&sizes);
     // SAFETY: valid create info on a live device.
@@ -961,20 +1061,21 @@ fn write_set(
     pool: vk::DescriptorPool,
     layout: vk::DescriptorSetLayout,
     uniforms: vk::Buffer,
-    bindings: [Binding; 3],
+    bindings: &[Binding],
 ) -> Result<vk::DescriptorSet> {
     let layouts = [layout];
     let info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts);
     // SAFETY: the pool and layout are live.
     let set = unsafe { device.allocate_descriptor_sets(&info)? }[0];
     let buffer = [vk::DescriptorBufferInfo { buffer: uniforms, offset: 0, range: vk::WHOLE_SIZE }];
-    let images = bindings.map(|b| match b {
+    let describe = |b: &Binding| match *b {
         Binding::Image(view) => {
             let layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
             [vk::DescriptorImageInfo::default().image_view(view).image_layout(layout)]
         }
         Binding::Sampler(sampler) => [vk::DescriptorImageInfo::default().sampler(sampler)],
-    });
+    };
+    let images: Vec<_> = bindings.iter().map(describe).collect();
     let mut writes = vec![
         vk::WriteDescriptorSet::default()
             .dst_set(set)
@@ -1041,15 +1142,25 @@ fn set_area(device: &ash::Device, cmd: vk::CommandBuffer, area: vk::Rect2D) {
     }
 }
 
-fn instance_buffer(device: &ash::Device, allocator: &mut Allocator, frame: usize, capacity: usize) -> Result<Buffer> {
-    Buffer::new(
-        device,
-        allocator,
-        &format!("model instances (frame {frame})"),
-        (capacity * size_of::<ModelInstance>()) as u64,
-        vk::BufferUsageFlags::VERTEX_BUFFER,
-        MemoryLocation::CpuToGpu,
-    )
+/// A buffer the CPU fills each frame with up to `capacity` instances.
+fn instance_buffer<T>(device: &ash::Device, allocator: &mut Allocator, name: &str, capacity: usize) -> Result<Buffer> {
+    let size = (capacity * size_of::<T>()) as u64;
+    Buffer::new(device, allocator, name, size, vk::BufferUsageFlags::VERTEX_BUFFER, MemoryLocation::CpuToGpu)
+}
+
+/// Replaces `buffer` if it cannot hold `count` instances. The GPU must be done with it.
+fn grow<T>(
+    device: &ash::Device,
+    allocator: &mut Allocator,
+    buffer: &mut Buffer,
+    name: &str,
+    count: usize,
+) -> Result<()> {
+    if buffer.size < (count * size_of::<T>()) as u64 {
+        let new = instance_buffer::<T>(device, allocator, name, count.next_power_of_two())?;
+        std::mem::replace(buffer, new).destroy(device, allocator);
+    }
+    Ok(())
 }
 
 fn upload_mesh(ctx: &Context, allocator: &mut Allocator, name: &str, mesh: &MeshData) -> Result<GpuMesh> {

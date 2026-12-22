@@ -219,9 +219,18 @@ MSAA rather than TAA: it needs no motion vectors and never smears small moving u
 - **Pose** is worked out on the client (`pose.rs`) from how units move and what they shoot: heading, turret aim, recoil, stride. The simulation has no headings, and nothing here feeds back into it.
 - **Buildings** stand on the highest ground under them, on deep foundations, so a slope never swallows one. Clicks test against the same height.
 
+**4c, battle effects.** Everything here is for show: `crates/game/src/effects` watches the difference between two snapshots (who fired, who died, what moved) and feeds nothing back to the simulation.
+
+- **Particles** are moved on the CPU and drawn as soft discs, sorted back to front in one draw. Smoke is lit by the sun, its shadows and nearby fires; fire takes its colour from its heat. One blend does both, because colours come out already multiplied by opacity. GPU simulation waits until counts call for it.
+- **Lights:** the 32 brightest flashes and fires each light every surface near them, with no shadows. Every pixel looks at every one, so more than that needs clustering.
+- **Ground marks:** scorches and vehicle tracks are drawn once into a 4096² image over the whole map and stay for the match. They cost nothing after that, however many there are.
+- **What is left behind:** wrecks burn and sink, and a fallen building goes down into its own rubble, which stays a while or until something is built over it.
+
+Two passes join the list in 4a: ground marks first, only when there are new ones, and effects between the scene and bloom, only when there are particles.
+
 ## 16. Open technical questions
 
-- Visibility buffer or thin G-buffer. Forward shading over a depth prepass holds until there are many dynamic lights (4c).
+- Visibility buffer or thin G-buffer. Forward shading over a depth prepass holds for the 32 lights of 4c; many more call for clustering or deferred shading.
 - Shader language once mesh shaders and ray tracing arrive: Slang or HLSL (Slang preferred).
 - Network topology for multiplayer: peer-to-peer or relay server (Phase 5).
 - Prediction for the possessed commander under lockstep (Phase 5).
