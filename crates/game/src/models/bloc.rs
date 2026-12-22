@@ -25,7 +25,6 @@ const SOOT: Paint = matte([0.025, 0.023, 0.021], 0.95);
 const GLASS: Paint = slick([0.02, 0.025, 0.028], 0.08);
 const LAMP: Paint = glowing([1.0, 0.74, 0.38], 9.0);
 const WINDOW: Paint = glowing([1.0, 0.44, 0.12], 0.9);
-const LENS: Paint = glowing([1.0, 0.42, 0.08], 3.0);
 const FLAME: Paint = glowing([1.0, 0.36, 0.07], 16.0);
 
 fn v(x: f32, y: f32, z: f32) -> Vec3 {
@@ -100,61 +99,6 @@ pub fn truck(k: &mut Kit) {
     });
     k.at(v(0.0, 1.55, -0.74), Quat::IDENTITY, |k| k.turned(&[(0.16, 0.0), (0.16, 0.10), (0.12, 0.13)], 10, BRASS));
     k.block(v(0.0, 0.62, -0.74), v(0.72, 0.20, 1.10), 0.03, GUNMETAL);
-}
-
-// ---- Rifleman ----
-
-/// Where the legs hang from: half a stance either side of this.
-pub const HIP: Vec3 = Vec3::new(0.12, 0.72, 0.0);
-
-pub fn soldier_leg(k: &mut Kit) {
-    k.block(v(0.0, -0.24, 0.0), v(0.17, 0.52, 0.20), 0.04, CANVAS);
-    k.block(v(0.0, -0.60, 0.03), v(0.17, 0.24, 0.30), 0.045, RUBBER);
-}
-
-/// Everything above the hips, a little larger than life.
-pub fn soldier(k: &mut Kit) {
-    // A greatcoat that flares below the belt.
-    let skirt = outline(&[(-0.21, 0.42), (0.21, 0.42), (0.16, 0.92), (-0.16, 0.92)]);
-    k.slab(&skirt, (-0.26, 0.26), 0.05, ARMOUR);
-    k.block(v(0.0, 0.92, 0.0), v(0.47, 0.08, 0.35), 0.02, WOOD);
-    let chest = outline(&[(-0.15, 0.94), (0.16, 0.94), (0.19, 1.20), (0.12, 1.40), (-0.13, 1.40), (-0.18, 1.18)]);
-    k.slab(&chest, (-0.25, 0.25), 0.055, ARMOUR);
-    // Shoulder plates in the owner's colour, a pack with a bedroll, pouches.
-    k.both_sides(|k, s| {
-        k.at(v(s * 0.29, 1.34, 0.0), Quat::from_rotation_z(-s * 0.5), |k| {
-            k.block(Vec3::ZERO, v(0.21, 0.09, 0.28), 0.03, INSIGNIA)
-        });
-        k.block(v(s * 0.13, 0.98, 0.20), v(0.13, 0.13, 0.08), 0.02, WOOD);
-    });
-    k.block(v(0.0, 1.16, -0.27), v(0.36, 0.40, 0.18), 0.04, CANVAS);
-    k.at(v(0.0, 1.41, -0.27), Quat::from_rotation_z(FRAC_PI_2), |k| {
-        k.turned(&[(0.06, -0.23), (0.08, -0.20), (0.08, 0.20), (0.06, 0.23)], 8, ARMOUR_DARK);
-    });
-    // Gas mask and a wide-brimmed helmet.
-    k.at(v(0.0, 1.42, 0.01), Quat::IDENTITY, |k| k.turned(&[(0.10, 0.0), (0.13, 0.08), (0.13, 0.24)], 10, RUBBER));
-    k.at(v(0.0, 1.49, 0.13), Quat::from_rotation_x(1.9), |k| {
-        k.turned(&[(0.05, 0.0), (0.06, 0.10), (0.05, 0.13)], 8, GUNMETAL)
-    });
-    k.both_sides(|k, s| {
-        k.at(v(s * 0.055, 1.58, 0.115), Quat::from_rotation_x(FRAC_PI_2), |k| {
-            k.turned(&[(0.035, 0.0), (0.035, 0.03)], 8, LENS)
-        });
-    });
-    k.at(v(0.0, 1.62, 0.0), Quat::from_rotation_x(0.06), |k| {
-        k.turned(&[(0.215, 0.0), (0.225, 0.02), (0.165, 0.07), (0.150, 0.15), (0.09, 0.215), (0.0, 0.235)], 14, ARMOUR);
-    });
-    // Rifle held across the body, both hands on it.
-    k.at(v(0.10, 1.10, 0.27), Quat::from_rotation_y(-0.12) * Quat::from_rotation_x(-0.10), |k| {
-        k.block(v(0.0, -0.03, -0.18), v(0.055, 0.12, 0.34), 0.018, WOOD);
-        k.block(v(0.0, 0.0, 0.10), v(0.05, 0.08, 0.40), 0.015, WOOD);
-        k.rod(v(0.0, 0.035, 0.05), v(0.0, 0.035, 0.72), 0.02, 6, GUNMETAL);
-        k.block(v(0.0, 0.035, 0.80), v(0.012, 0.035, 0.22), 0.004, STEEL);
-    });
-    k.rod(v(0.31, 1.28, 0.02), v(0.34, 1.02, 0.08), 0.07, 7, ARMOUR);
-    k.rod(v(0.34, 1.02, 0.08), v(0.13, 1.05, 0.22), 0.062, 7, ARMOUR);
-    k.rod(v(-0.31, 1.28, 0.02), v(-0.27, 1.03, 0.20), 0.07, 7, ARMOUR);
-    k.rod(v(-0.27, 1.03, 0.20), v(0.06, 1.12, 0.42), 0.062, 7, ARMOUR);
 }
 
 // ---- Buildings ----

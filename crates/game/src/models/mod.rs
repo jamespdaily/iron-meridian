@@ -7,6 +7,7 @@ mod bloc;
 mod field;
 mod figure;
 pub mod kit;
+pub mod soldier;
 
 use glam::Vec3;
 use im_render::ModelMesh;
@@ -21,9 +22,7 @@ pub use figure::Skeleton;
 #[repr(u32)]
 pub enum Model {
     Truck,
-    Soldier,
     /// One leg, hanging from the hip at the origin.
-    SoldierLeg,
     Hq,
     /// The lamp that turns on the HQ's roof.
     HqLamp,
@@ -39,10 +38,8 @@ pub enum Model {
 }
 
 impl Model {
-    pub const ALL: [Model; 11] = [
+    pub const ALL: [Model; 9] = [
         Model::Truck,
-        Model::Soldier,
-        Model::SoldierLeg,
         Model::Hq,
         Model::HqLamp,
         Model::Refinery,
@@ -57,8 +54,6 @@ impl Model {
         let mut k = kit::Kit::new();
         match self {
             Model::Truck => bloc::truck(&mut k),
-            Model::Soldier => bloc::soldier(&mut k),
-            Model::SoldierLeg => bloc::soldier_leg(&mut k),
             Model::Hq => bloc::hq(&mut k),
             Model::HqLamp => bloc::hq_lamp(&mut k),
             Model::Refinery => bloc::refinery(&mut k),
@@ -77,7 +72,7 @@ pub fn all() -> Vec<ModelMesh> {
     Model::ALL.iter().map(|m| m.build()).collect()
 }
 
-pub use bloc::{HIP, HQ_LAMP, PUMP_PIVOT};
+pub use bloc::{HQ_LAMP, PUMP_PIVOT};
 
 /// A textured unit with bones, and the number the renderer knows it by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +80,8 @@ pub use bloc::{HIP, HQ_LAMP, PUMP_PIVOT};
 pub enum Figure {
     /// The Diesel Bloc's main tank.
     Foreman,
+    /// The Diesel Bloc's Line Shift rifleman.
+    Rifleman,
 }
 
 macro_rules! skeleton {
@@ -96,18 +93,20 @@ macro_rules! skeleton {
 }
 
 impl Figure {
-    pub const ALL: [Figure; 1] = [Figure::Foreman];
+    pub const ALL: [Figure; 2] = [Figure::Foreman, Figure::Rifleman];
 
     /// What its files are called.
     fn name(self) -> &'static str {
         match self {
             Figure::Foreman => "foreman",
+            Figure::Rifleman => "rifleman",
         }
     }
 
     pub fn skeleton(self) -> &'static Skeleton {
         match self {
             Figure::Foreman => skeleton!("foreman"),
+            Figure::Rifleman => skeleton!("rifleman"),
         }
     }
 }
@@ -126,7 +125,6 @@ pub fn building_height(kind: BuildingKind) -> f32 {
     }
 }
 
-pub const SOLDIER_MUZZLE: Vec3 = Vec3::new(0.02, 1.22, 1.15);
 pub const TRUCK_EXHAUST: [Vec3; 1] = [Vec3::new(0.44, 1.98, -0.03)];
 /// The top of the refinery's flare stack.
 pub const FLARE: Vec3 = Vec3::new(3.4, 7.7, 0.35);
@@ -178,7 +176,6 @@ mod tests {
             // Hundreds of units can be on screen; a dozen buildings can.
             let budget = match m {
                 Model::Hq | Model::Refinery | Model::Factory => 14_000,
-                Model::SoldierLeg => 300,
                 _ => 6_000,
             };
             assert!((1..=budget).contains(&triangles), "{m:?} has {triangles} triangles");
@@ -211,7 +208,7 @@ mod tests {
 
     #[test]
     fn units_carry_their_owners_colour() {
-        for m in [Model::Truck, Model::Soldier, Model::Hq, Model::Mast] {
+        for m in [Model::Truck, Model::Hq, Model::Mast] {
             assert!(m.build().vertices.iter().any(|v| v.color[3] > 0.9), "{m:?} shows no owner");
         }
     }
@@ -230,6 +227,7 @@ mod tests {
             let bones = kind.skeleton().pose(Affine3A::IDENTITY, 0.0, &[]).len();
             let budgets = match kind {
                 Figure::Foreman => [75_000, 30_000, 15_000],
+                Figure::Rifleman => [20_000, 8_000, 3_000],
             };
             assert_eq!(figure.details.len(), budgets.len());
             for (mesh, budget) in figure.details.iter().zip(budgets) {
@@ -267,7 +265,7 @@ mod tests {
         let mut count = 0;
         for [x, y, z, _] in links {
             let far = Vec3::new(x, y, z).length();
-            let link = Figure::Foreman.skeleton().link();
+            let link = Figure::Foreman.skeleton().link().unwrap();
             // Corners on the outside of a bend go further than those inside it.
             assert!((0.2..2.0).contains(&(far / link)), "{far} m to the next link, {link} m on");
             count += 1;

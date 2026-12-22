@@ -28,7 +28,6 @@ from PIL import Image
 
 import kit
 
-SIZE = int(os.environ.get("BAKE_SIZE", 2048))
 SAMPLES = int(os.environ.get("BAKE_SAMPLES", 12))
 WORK = os.environ.get("BAKE_WORK", os.path.join(HERE, "work"))
 OUT = os.path.join(HERE, "..", "..", "data", "figures")
@@ -229,10 +228,33 @@ def corners(objects, scale, bones):
             step = np.array(list(o["step"])).reshape(4, 4)
             slide = world @ step[:3, :3].T + step[:3, 3] - world
             slid = normal @ step[:3, :3].T
-        which = np.full((n, 1), bones.index(o["bone"]), np.float32)
+        which = np.zeros((n, 8), np.float32)
+        if "skin" in o:
+            which[:, :4], which[:, 4:] = weights(world, o["skin"], bones)
+        else:
+            which[:, 0], which[:, 4] = bones.index(o["bone"]), 255
         parts = [to_game(world) * scale, to_game(normal), to_game(tangent), sign, uv * [1, -1] + [0, 1], which, to_game(slide) * scale, to_game(slid)]
         rows.append(np.hstack(parts))
     return np.vstack(rows).astype(np.float32)
+
+
+def weights(points, skin, bones):
+    """The four bones each point follows most, and how much, of 255 in all.
+    Halfway round a joint it follows both sides equally."""
+    pull = np.empty((len(points), len(skin)))
+    for i, line in enumerate(skin):
+        fields = line.split("|")
+        a, b, r = np.array(fields[1:4], float), np.array(fields[4:7], float), float(fields[7])
+        t = np.clip((points - a) @ (b - a) / ((b - a) @ (b - a)), 0, 1)
+        pull[:, i] = (np.linalg.norm(points - a - t[:, None] * (b - a), axis=1) / r + 0.05) ** -7
+    best = np.argsort(-pull, axis=1)[:, :4]
+    best = np.pad(best, ((0, 0), (0, max(0, 4 - best.shape[1]))))
+    share = np.take_along_axis(pull, best, 1)
+    share[:, len(skin) :] = 0
+    share = np.floor(share / share.sum(1, keepdims=True) * 255)
+    share[:, 0] += 255 - share.sum(1)
+    names = np.array([bones.index(line.split("|")[0]) for line in skin])
+    return names[best], share
 
 
 def _read(source, key, count, width, kind=np.float32):
@@ -270,10 +292,9 @@ def packed(rows):
     vertices["tangent"][:, :3] = short(rows[:, 6:9])
     vertices["tangent"][:, 3] = short(rows[:, 9])
     vertices["uv"] = np.round(np.clip(rows[:, 10:12], 0, 1) * 65535)
-    vertices["bones"][:, 0] = rows[:, 12]
-    vertices["weights"][:, 0] = 255
-    vertices["slide"][:, :3] = rows[:, 13:16]
-    vertices["slide_normal"][:, :3] = np.round(rows[:, 16:19] * 127)
+    vertices["bones"], vertices["weights"] = rows[:, 12:16], rows[:, 16:20]
+    vertices["slide"][:, :3] = rows[:, 20:23]
+    vertices["slide_normal"][:, :3] = np.round(rows[:, 23:26] * 127)
     out = np.zeros_like(vertices)
     out[order] = vertices
     return out, order[which].astype("<u4")
@@ -356,6 +377,7 @@ def pictures(name):
 
 if __name__ == "__main__":
     name, step = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "all"
+    SIZE = int(os.environ.get("BAKE_SIZE", importlib.import_module(name).TEXTURE))
     if step == "all":
         run = lambda s: subprocess.Popen([sys.executable, __file__, name, s])
         assert run("prepare").wait() == 0
