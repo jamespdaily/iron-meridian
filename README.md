@@ -35,14 +35,15 @@ cargo run --release -- --help
 | X | Stop the selection |
 | Click a building | Select it; its production panel opens at the bottom |
 | R / T (building selected) | Queue a unit: Rifleman or Tank at the factory, Truck at the HQ |
+| B / V (headquarters selected) | Place a Refinery or a Factory near your buildings: green can go there, red says why not. Left-click builds, Shift-click keeps placing, right-click or Esc cancels |
 | Backspace (building selected) | Cancel the last unit queued, refunding it |
 | Right-click (building selected) | Set where its new units gather |
 | Ctrl+0–9 | Make the selection a control group |
 | 0–9 | Recall a control group; press twice to centre the camera on it |
 | F1 | Debug panel: frame-time graph, pause / step / speed, state hash, camera, GPU |
-| Esc | Cancel attack-move, else quit |
+| Esc | Cancel placing or attack-move, else quit |
 
-**A match:** each side starts with a headquarters, a refinery, a factory, three trucks, eight riflemen and 300 fuel. Trucks haul crude from the dark deposits to the nearest refining building on their own; refining turns crude into fuel at a fixed rate, so more trucks need more refineries. Fuel buys units. The red side spends its fuel and attacks once it has gathered eight fighters. A side loses when every one of its units is dead (buildings can't be destroyed yet).
+**A match:** each side starts with a headquarters, a refinery, a factory, three trucks, eight riflemen and 300 fuel. Trucks haul crude from the dark deposits to whichever refining building will be done with the load soonest, on their own; refining turns crude into fuel at a fixed rate, so more trucks need more refineries. Fuel buys units and buildings; a building is paid for when placed and finishes on its own. The red side adds a second refinery and factory, spends the rest on units, and attacks once it has gathered eight fighters. A side loses when every one of its units is dead (buildings can't be destroyed yet).
 
 The title bar shows frame rate, frame time, simulation tick time, unit count and GPU.
 Environment: `IM_VALIDATION=1` / `0` forces Vulkan validation on or off; `RUST_LOG=debug` for more logging.

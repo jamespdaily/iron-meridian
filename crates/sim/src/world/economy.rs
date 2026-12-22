@@ -129,6 +129,24 @@ impl BuildingKind {
         }
     }
 
+    /// Fuel to build one, if players can build it. Each side has one HQ.
+    pub const fn cost(self) -> Option<i32> {
+        match self {
+            BuildingKind::Hq => None,
+            BuildingKind::Refinery => Some(200),
+            BuildingKind::Factory => Some(250),
+        }
+    }
+
+    /// Ticks to build one.
+    pub const fn build_ticks(self) -> u32 {
+        match self {
+            BuildingKind::Hq => 60 * 20,
+            BuildingKind::Refinery => 20 * 20,
+            BuildingKind::Factory => 25 * 20,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             BuildingKind::Hq => "Headquarters",
@@ -160,6 +178,14 @@ pub struct Building {
     pub crude: i32,
     /// Ticks until the next crude is refined.
     pub refine_timer: u32,
+    /// Ticks of construction done; the building works once this reaches its build time.
+    pub built: u32,
+}
+
+impl Building {
+    pub fn is_complete(&self) -> bool {
+        self.built >= self.kind.build_ticks()
+    }
 }
 
 /// A crude oil field. It is gone once emptied.
@@ -249,31 +275,8 @@ impl World {
             self.deposits.insert(e, Deposit { at, crude: DEPOSIT_CRUDE, field });
         }
         for (player, kind, (origin, centre)) in sites {
-            let facing = if player == 0 { Fixed::ONE } else { -Fixed::ONE };
-            let reach = self.nav_cell_size() * Fixed::from_ratio(kind.footprint() as i32, 2) + Fixed::from_int(2);
-            let dock = self.walkable_spot(self.clamp_to_map(centre + FVec2::new(facing * reach, Fixed::ZERO)));
-            let rally = self.walkable_spot(self.clamp_to_map(dock + FVec2::new(facing * RALLY_DISTANCE, Fixed::ZERO)));
-            let dock_field = self.pinned_field(dock);
-            let rally_field = self.pinned_field(rally);
-            let e = self.entities.spawn();
-            self.owners.insert(e, player);
-            self.buildings.insert(
-                e,
-                Building {
-                    kind,
-                    owner: player,
-                    centre,
-                    origin,
-                    dock,
-                    dock_field,
-                    rally,
-                    rally_field,
-                    queue: Vec::new(),
-                    progress: 0,
-                    crude: 0,
-                    refine_timer: 0,
-                },
-            );
+            let e = self.finish_building(player, kind, origin, centre, kind.build_ticks());
+            let dock = self.buildings.get(e).map_or(centre, |b| b.dock);
             if kind == BuildingKind::Hq {
                 for k in 0..START_TRUCKS as i32 {
                     let at = self.walkable_spot(self.clamp_to_map(dock + FVec2::from_ints(0, 3 * (k - 1))));
@@ -284,35 +287,95 @@ impl World {
         self.fuel.fill(START_FUEL);
     }
 
-    fn nav_cell_size(&self) -> Fixed {
+    /// Adds a building on an already blocked footprint, with its door facing
+    /// the enemy side, its rally point beyond the door, and their fields.
+    /// `built` is its construction so far, in ticks.
+    pub(super) fn finish_building(
+        &mut self,
+        player: PlayerId,
+        kind: BuildingKind,
+        origin: (u32, u32),
+        centre: FVec2,
+        built: u32,
+    ) -> Entity {
+        let facing = if player == 0 { Fixed::ONE } else { -Fixed::ONE };
+        let reach = self.nav_cell_size() * Fixed::from_ratio(kind.footprint() as i32, 2) + Fixed::from_int(2);
+        let dock = self.walkable_spot(self.clamp_to_map(centre + FVec2::new(facing * reach, Fixed::ZERO)));
+        let rally = self.walkable_spot(self.clamp_to_map(dock + FVec2::new(facing * RALLY_DISTANCE, Fixed::ZERO)));
+        // Nobody can use a site until it is finished, so its fields wait in the
+        // rebuild queue instead of holding up this tick.
+        let field = if built < kind.build_ticks() { World::queued_field } else { World::pinned_field };
+        let dock_field = field(self, dock);
+        let rally_field = field(self, rally);
+        let e = self.entities.spawn();
+        self.owners.insert(e, player);
+        self.buildings.insert(
+            e,
+            Building {
+                kind,
+                owner: player,
+                centre,
+                origin,
+                dock,
+                dock_field,
+                rally,
+                rally_field,
+                queue: Vec::new(),
+                progress: 0,
+                crude: 0,
+                refine_timer: 0,
+                built,
+            },
+        );
+        e
+    }
+
+    pub(super) fn nav_cell_size(&self) -> Fixed {
         self.terrain.cell_size()
     }
 
-    /// Blocks the footprint of a `kind` centred near `at`. Returns its first
-    /// cell and its exact centre.
-    fn block_footprint(&mut self, kind: BuildingKind, at: FVec2) -> ((u32, u32), FVec2) {
+    /// The footprint a `kind` placed near `at` would take: its first cell and
+    /// its exact centre. Footprints snap to whole cells and stay on the map.
+    pub fn footprint_at(&self, kind: BuildingKind, at: FVec2) -> ((u32, u32), FVec2) {
         let n = kind.footprint();
         let cells = self.nav.cells();
         let c = self.nav.cell_at(at);
         let (ci, cj) = (c % cells, c / cells);
         let i0 = ci.saturating_sub(n / 2).min(cells - n);
         let j0 = cj.saturating_sub(n / 2).min(cells - n);
-        for j in j0..j0 + n {
-            for i in i0..i0 + n {
-                self.nav.block(j * cells + i);
-            }
-        }
         let cs = self.nav_cell_size();
         let half = cs * Fixed::from_ratio(n as i32, 2);
         let centre = FVec2::new(cs * Fixed::from_int(i0 as i32) + half, cs * Fixed::from_int(j0 as i32) + half);
         ((i0, j0), centre)
     }
 
+    /// Blocks the footprint of a `kind` placed near `at`; see [`World::footprint_at`].
+    pub(super) fn block_footprint(&mut self, kind: BuildingKind, at: FVec2) -> ((u32, u32), FVec2) {
+        let ((i0, j0), centre) = self.footprint_at(kind, at);
+        let (n, cells) = (kind.footprint(), self.nav.cells());
+        for j in j0..j0 + n {
+            for i in i0..i0 + n {
+                self.nav.block(j * cells + i);
+            }
+        }
+        ((i0, j0), centre)
+    }
+
     /// A flow field to `at` that lives as long as whatever holds its id.
-    fn pinned_field(&mut self, at: FVec2) -> FieldId {
+    pub(super) fn pinned_field(&mut self, at: FVec2) -> FieldId {
         let id = self.next_field;
         self.next_field += 1;
         self.fields.insert(id, FlowField::build(&self.nav, self.nav.cell_at(at)));
+        id
+    }
+
+    /// Like [`World::pinned_field`], but computed over the next ticks by
+    /// [`World::refresh_fields`]; until then it leads nowhere.
+    fn queued_field(&mut self, at: FVec2) -> FieldId {
+        let id = self.next_field;
+        self.next_field += 1;
+        self.fields.insert(id, FlowField::unbuilt(&self.nav, self.nav.cell_at(at)));
+        self.stale_fields.insert(id);
         id
     }
 
@@ -363,7 +426,8 @@ impl World {
                 let cost = kind.stats().cost;
                 let fuel = &mut self.fuel[player as usize];
                 let Some(b) = self.buildings.get_mut(*building) else { return true };
-                if b.kind.produces().contains(kind) && b.queue.len() < QUEUE_LIMIT && *fuel >= cost {
+                let open = b.built >= b.kind.build_ticks();
+                if open && b.kind.produces().contains(kind) && b.queue.len() < QUEUE_LIMIT && *fuel >= cost {
                     *fuel -= cost;
                     b.queue.push(*kind);
                 }
@@ -380,6 +444,7 @@ impl World {
                     }
                 }
             }
+            Order::Build { kind, at } => self.build(player, *kind, *at),
             Order::SetRally { building, target } => {
                 if !own(self, *building) {
                     return true;
@@ -498,7 +563,7 @@ impl World {
             let dock = self
                 .buildings
                 .iter()
-                .filter(|(_, b)| b.owner == owner && reaches(self, b.dock_field))
+                .filter(|(_, b)| b.owner == owner && b.is_complete() && reaches(self, b.dock_field))
                 .filter_map(|(b, bld)| {
                     let rate = bld.kind.refine_ticks()?;
                     let drive = (bld.dock - pos).length() / (speed * TICK_DT);
@@ -537,7 +602,7 @@ impl World {
         let World { buildings, fuel, .. } = self;
         for (_, b) in buildings.iter_mut() {
             let Some(rate) = b.kind.refine_ticks() else { continue };
-            if b.crude == 0 {
+            if b.crude == 0 || !b.is_complete() {
                 continue;
             }
             b.refine_timer = b.refine_timer.saturating_sub(1);

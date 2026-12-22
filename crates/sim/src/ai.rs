@@ -16,11 +16,15 @@ pub const PUSH_GROUP: usize = 8;
 pub const TRUCKS_WANTED: usize = 5;
 /// Units it keeps queued at each factory.
 const FACTORY_QUEUE: usize = 2;
+/// Buildings it adds, in order, each once it has this many fighters to hold
+/// the ground: the count of that kind it wants, and the fighters needed.
+const EXPANSION: [(BuildingKind, usize, usize); 2] = [(BuildingKind::Refinery, 2, 8), (BuildingKind::Factory, 2, 14)];
 /// Riflemen per tank it aims for.
 const RIFLEMEN_PER_TANK: usize = 3;
 
-/// Keeps its trucks and factories busy, and pushes idle fighters at the
-/// middle of the enemy army once enough have gathered.
+/// Keeps its trucks and factories busy, expands once it has an army to hold
+/// the ground, and pushes idle fighters at the middle of the enemy army once
+/// enough have gathered.
 #[derive(Clone, Copy, Debug)]
 pub struct PushAi {
     pub player: PlayerId,
@@ -54,7 +58,24 @@ impl PushAi {
             .collect();
         let count = |kind: UnitKind| mine.iter().filter(|k| **k == kind).count();
         let (trucks, riflemen, tanks) = (count(UnitKind::Truck), count(UnitKind::Rifleman), count(UnitKind::Tank));
-        for b in world.buildings_of(self.player) {
+        let bases = world.buildings_of(self.player);
+        let have =
+            |kind: BuildingKind| bases.iter().filter(|b| world.building(**b).is_some_and(|b| b.kind == kind)).count();
+        let next = EXPANSION
+            .iter()
+            .find(|(kind, wanted, _)| have(*kind) < *wanted)
+            .filter(|(_, _, fighters)| riflemen + tanks >= *fighters)
+            .and_then(|(kind, ..)| Some((*kind, kind.cost()?, world.find_site(self.player, *kind)?)));
+        // Units would eat the income before a building is ever affordable, so
+        // the factories wait while it saves for one.
+        let saving = next.is_some();
+        if let Some((kind, cost, at)) = next
+            && fuel >= cost
+        {
+            fuel -= cost;
+            orders.push(Order::Build { kind, at });
+        }
+        for b in bases {
             let Some(building) = world.building(b) else { continue };
             let mut buy = |kind: UnitKind, orders: &mut Vec<Order>| {
                 let cost = kind.stats().cost;
@@ -69,7 +90,7 @@ impl PushAi {
                 BuildingKind::Hq if building.queue.is_empty() && trucks < TRUCKS_WANTED => {
                     buy(UnitKind::Truck, orders);
                 }
-                BuildingKind::Factory if building.queue.len() < FACTORY_QUEUE => {
+                BuildingKind::Factory if !saving && building.is_complete() && building.queue.len() < FACTORY_QUEUE => {
                     let queued_tanks = building.queue.iter().filter(|k| **k == UnitKind::Tank).count();
                     let want_tank = (tanks + queued_tanks) * RIFLEMEN_PER_TANK < riflemen;
                     if !(want_tank && buy(UnitKind::Tank, orders)) {

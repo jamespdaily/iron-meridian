@@ -1,7 +1,9 @@
 //! The simulated world and its tick.
 
+mod construction;
 mod economy;
 
+pub use construction::{BUILD_RADIUS, FIELD_REBUILDS_PER_TICK, Refusal};
 pub use economy::{
     Building, BuildingKind, CARGO, DEPOSIT_CRUDE, Deposit, Harvester, Job, LOAD_TICKS, QUEUE_LIMIT, REACH, START_FUEL,
     START_TRUCKS, SUPPLY_CAP, UnitKind, UnitStats,
@@ -12,7 +14,7 @@ use crate::nav::{FlowField, NavGrid, UNREACHABLE};
 use crate::{Command, Order, PlayerId, TICK_DT, Terrain};
 use im_core::{FVec2, Fixed, Pcg32, StateHasher};
 use im_ecs::{Entities, Entity, Storage};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Players in a match. Two for now: the local player and one opponent.
 pub const PLAYERS: PlayerId = 2;
@@ -136,6 +138,8 @@ pub struct World {
     nav: NavGrid,
     fields: BTreeMap<FieldId, FlowField>,
     next_field: FieldId,
+    /// Fields built before the map last changed, waiting to be rebuilt.
+    stale_fields: BTreeSet<FieldId>,
     entities: Entities,
     positions: Storage<FVec2>,
     movers: Storage<Mover>,
@@ -190,6 +194,7 @@ impl World {
             nav,
             fields: BTreeMap::new(),
             next_field: 0,
+            stale_fields: BTreeSet::new(),
             entities: Entities::new(),
             positions: Storage::new(),
             movers: Storage::new(),
@@ -324,6 +329,8 @@ impl World {
         for command in commands {
             self.apply(command);
         }
+        self.refresh_fields();
+        self.construct();
         self.fight();
         self.run_economy();
         self.move_units();
@@ -384,7 +391,7 @@ impl World {
                 }
                 self.drop_unused_fields();
             }
-            Order::Produce { .. } | Order::CancelProduction { .. } | Order::SetRally { .. } => {
+            Order::Produce { .. } | Order::CancelProduction { .. } | Order::SetRally { .. } | Order::Build { .. } => {
                 unreachable!("handled by apply_production")
             }
         }
@@ -725,6 +732,10 @@ impl World {
         for fuel in self.fuel {
             h.write_u32(fuel as u32);
         }
+        h.write_u32(self.stale_fields.len() as u32);
+        for id in &self.stale_fields {
+            h.write_u32(*id);
+        }
         let write_entity = |h: &mut StateHasher, e: Option<Entity>| match e {
             Some(e) => {
                 h.write_u32(e.index());
@@ -803,6 +814,7 @@ impl World {
                 h.write_u32(b.progress);
                 h.write_u32(b.crude as u32);
                 h.write_u32(b.refine_timer);
+                h.write_u32(b.built);
             }
             if let Some(d) = self.deposits.get(e) {
                 h.write_fvec2(d.at);
@@ -848,6 +860,7 @@ impl World {
                     size: (self.terrain.cell_size() * Fixed::from_int(b.kind.footprint() as i32)).to_f32(),
                     queue: b.queue.clone(),
                     progress: b.progress as f32 / head as f32,
+                    built: (b.built as f32 / b.kind.build_ticks() as f32).min(1.0),
                     rally: ground(b.rally),
                     crude: b.crude,
                 });
@@ -911,6 +924,8 @@ pub struct BuildingView {
     pub queue: Vec<UnitKind>,
     /// How far along the first unit in the queue is, 0 to 1.
     pub progress: f32,
+    /// How far along the building's own construction is; 1 once it works.
+    pub built: f32,
     pub rally: [f32; 3],
     pub crude: i32,
 }
