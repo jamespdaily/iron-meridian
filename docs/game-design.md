@@ -40,12 +40,28 @@ One world, three tech paths. This keeps the art coherent while each faction stil
 
 | | **Diesel Bloc** | **Ether Union** | **Steam Old Guard** |
 |---|---|---|---|
+| Motto | "Ten more by Friday." | "Be elsewhere." | "Mended, and returned to duty." |
+| Who they are | War factories that never stopped, and became a country | The engineers who left, and took the electricity with them | The old empire, still turning up for work |
 | Fantasy | Industrial mass, armour, artillery | Fragile, fast, advanced: arc weapons, shields, teleport relays | Old empire, brass and steam, airships, hard to kill |
 | Real-world references | Soviet and German heavy industry, interwar tank prototypes | Art Deco, Tesla-era electrical engineering, Streamline Moderne | Victorian and Edwardian engineering, landships, dreadnoughts |
 | Shape language | Blocky, wedges, low and wide | Curves, vertical fins, glass and coils | Round, riveted, tall smokestacks |
 | Economy mechanic | **Refineries.** Raw fuel is harvested, then refined. Slow to start, then snowballs. | **Power grid.** Pylons generate power and set where you can build. Cut the grid and production stalls. | **Salvage.** Wrecks from both sides are reclaimed. Rewards fighting and field repair. |
 | Play style | Slow, unstoppable pushes; strong in long games | Hit-and-run, map control, flanking via relays | Attrition, veterancy (survivors grow stronger), repairing in the field |
 | Weakness | Mobility, early game | Losing the grid, losing units it can't afford to lose | Burst damage, needs fights to happen |
+
+### Identities
+
+Each side's screens, posters and signs come from one kind of period print. Players should know whose screen it is from across the room.
+
+| | **Diesel Bloc** | **Ether Union** | **Steam Old Guard** |
+|---|---|---|---|
+| Print | Factory poster: flat ink, halftone, crooked cards | Art Deco airbrush: glow, rays, arches | Banknote engraving: fine lines, borders, laurels |
+| Colours | Soot `#17160f`, Sulphur `#f2c511`, Newsprint `#efe6cc`, Olive `#6f7440` | Aubergine `#1b0d2e`, Violet `#5a2a86`, Plasma `#f0a6cb`, Pearl `#ffeef2`, Arc mint `#9dffe6` | Prussian `#12344a`, Brass `#d9a441`, Vellum `#f3ead2`, Mahogany `#6b4527` |
+| Letters | Dela Gothic One, Archivo Narrow | Limelight, Josefin Sans | Diplomata SC, IM Fell Double Pica, IM Fell English SC |
+| Emblem | A fuel drop in an octagonal nut | A pylon throwing rays | A crowned wheel in laurel |
+| The battle screen is built around | The production line | The power grid | Salvage and veterans |
+| How they fight | One road, one column, everything on it | Quick, thin and on your flank | By refusing to leave |
+| Loses to | Anyone who hits early, or goes around | One broken pylon | One very large bang |
 
 A fourth faction (occult or biomechanical) is a parked idea, considered only after the first three are fun and balanced.
 
@@ -103,7 +119,8 @@ Aim: as responsive and slick as Amplitude Studios' interfaces, adapted for an RT
 - **Outside a match** (menu, faction select, tech tree, campaign map, army builder, post-match stats): the full treatment, with layered panels, motion and depth.
 - **Tooltips inside tooltips:** hover a term inside a tooltip to open its explanation.
 - **Motion:** every panel and widget animates in and out with springs and easing (150–250 ms). Animations never delay an input taking effect.
-- **Faction skins:** riveted steel and stencil fonts for the Bloc, glass and arc light for the Union, brass and engraving for the Old Guard.
+- **Faction skins:** every side shares one layout (resources on top, map bottom left, the selection along the bottom, groups bottom right) and dresses it in its own print, as in section 4.
+- **Red only ever means the enemy or danger**, on every side's screen.
 
 ## 9. Art direction
 

@@ -49,6 +49,10 @@ fn total_crude(world: &World) -> i32 {
     world.deposits().iter().map(|(_, d)| d.crude).sum()
 }
 
+fn queue(w: &World, building: Entity) -> Vec<UnitKind> {
+    w.building(building).unwrap().queue.iter().map(|q| q.kind).collect()
+}
+
 #[test]
 fn each_player_starts_with_a_base_trucks_and_fuel() {
     let w = world(4);
@@ -110,7 +114,7 @@ fn produce_charges_up_front_then_sends_the_unit_to_the_rally_point() {
     let cost = UnitKind::Rifleman.stats().cost;
     order(&mut w, 0, Order::Produce { building: factory, kind: UnitKind::Rifleman });
     assert_eq!(w.fuel(0), START_FUEL - cost);
-    assert_eq!(w.building(factory).unwrap().queue, vec![UnitKind::Rifleman]);
+    assert_eq!(queue(&w, factory), [UnitKind::Rifleman]);
     run(&mut w, UnitKind::Rifleman.stats().build_ticks - 2);
     assert!(units_of(&w, 0, UnitKind::Rifleman).is_empty(), "not built yet");
     run(&mut w, 2);
@@ -170,12 +174,34 @@ fn cancelling_refunds_the_last_unit_queued() {
     let factory = building(&w, 0, BuildingKind::Factory);
     order(&mut w, 0, Order::Produce { building: factory, kind: UnitKind::Rifleman });
     order(&mut w, 0, Order::Produce { building: factory, kind: UnitKind::Tank });
-    order(&mut w, 0, Order::CancelProduction { building: factory });
-    assert_eq!(w.building(factory).unwrap().queue, vec![UnitKind::Rifleman]);
+    order(&mut w, 0, Order::CancelProduction { building: factory, number: None });
+    assert_eq!(queue(&w, factory), [UnitKind::Rifleman]);
     assert_eq!(w.fuel(0), START_FUEL - UnitKind::Rifleman.stats().cost);
     assert!(w.building(factory).unwrap().progress > 0, "the unit in progress keeps its progress");
-    order(&mut w, 0, Order::CancelProduction { building: factory });
+    order(&mut w, 0, Order::CancelProduction { building: factory, number: None });
     assert_eq!((w.fuel(0), w.building(factory).unwrap().progress), (START_FUEL, 0));
+}
+
+#[test]
+fn any_unit_in_the_queue_can_be_cancelled() {
+    use UnitKind::{Rifleman, Tank};
+    let mut w = world(0);
+    let factory = building(&w, 0, BuildingKind::Factory);
+    let cancel = |n| Order::CancelProduction { building: factory, number: Some(n) };
+    for kind in [Rifleman, Tank, Rifleman] {
+        order(&mut w, 0, Order::Produce { building: factory, kind });
+    }
+    let spent = |kinds: &[UnitKind]| START_FUEL - kinds.iter().map(|k| k.stats().cost).sum::<i32>();
+    order(&mut w, 1, cancel(1));
+    assert_eq!(queue(&w, factory).len(), 3, "not theirs to cancel");
+    order(&mut w, 0, cancel(1));
+    assert_eq!((queue(&w, factory), w.fuel(0)), (vec![Rifleman, Rifleman], spent(&[Rifleman, Rifleman])));
+    assert!(w.building(factory).unwrap().progress > 2, "the first carries on");
+    order(&mut w, 0, cancel(1));
+    assert_eq!(queue(&w, factory).len(), 2, "it is gone, and its number is not used again");
+    order(&mut w, 0, cancel(0));
+    assert_eq!(queue(&w, factory), [Rifleman]);
+    assert!(w.building(factory).unwrap().progress <= 1, "the next one starts from nothing");
 }
 
 #[test]

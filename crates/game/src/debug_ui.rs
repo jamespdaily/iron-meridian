@@ -13,6 +13,7 @@ pub struct DebugInfo<'a> {
     /// Most recent last, in milliseconds.
     pub frame_times: &'a [f32],
     pub tick_ms: f32,
+    pub ui_ms: f32,
     pub tick: u64,
     pub units: usize,
     pub particles: usize,
@@ -64,6 +65,7 @@ impl DebugPanel {
                     let last = info.frame_times.last().copied().unwrap_or(0.0);
                     ui.monospace(format!("{:6.0} fps   {last:6.2} ms/frame", info.fps));
                     ui.monospace(format!("sim tick  {:6.3} ms", info.tick_ms));
+                    ui.monospace(format!("game ui   {:6.3} ms", info.ui_ms));
                     frame_time_graph(ui, info.frame_times);
                     for (pass, ms) in info.gpu_times {
                         ui.monospace(format!("gpu {pass:<10} {ms:6.2} ms"));
@@ -153,6 +155,7 @@ mod tests {
             fps: 144.0,
             frame_times: times,
             tick_ms: 0.3,
+            ui_ms: 0.1,
             tick: 10,
             units: 1000,
             particles: 5000,

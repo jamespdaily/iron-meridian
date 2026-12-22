@@ -140,7 +140,7 @@ fn tanks_cost_command_points_and_cancelling_returns_them() {
     let price = UnitKind::Tank.stats().command;
     order(&mut w, 0, Order::Produce { building: factory, kind: UnitKind::Tank });
     assert_eq!(w.command_points(0), START_COMMAND - price);
-    order(&mut w, 0, Order::CancelProduction { building: factory });
+    order(&mut w, 0, Order::CancelProduction { building: factory, number: None });
     assert_eq!(w.command_points(0), START_COMMAND);
     // Spend them all, wait for fuel, and find there is no third tank.
     for _ in 0..START_COMMAND / price {

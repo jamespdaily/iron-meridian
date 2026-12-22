@@ -18,7 +18,7 @@ const OCTAVES: [Octave; 3] = [
 /// Height between terrace levels. Terracing turns steep hillsides into cliffs
 /// with ramps where the ground is gentler, which gives pathfinding something to
 /// route around.
-const TERRACE_STEP: Fixed = Fixed::from_int(6);
+pub const TERRACE_STEP: Fixed = Fixed::from_int(6);
 /// Fraction of each terrace step spent climbing; the rest is flat shelf.
 const TERRACE_RISE: Fixed = Fixed::from_ratio(1, 3);
 

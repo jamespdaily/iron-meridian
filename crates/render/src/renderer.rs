@@ -8,6 +8,7 @@ use crate::shadow::{self, ATLAS_SIZE, CASCADE_SIZE, CASCADES};
 use crate::swapchain::Swapchain;
 use crate::targets::{DEPTH_FORMAT, MARKS_FORMAT, Targets};
 use crate::timing::{PassTime, Timer};
+use crate::ui::Sheets;
 use anyhow::{Result, bail};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
@@ -53,8 +54,15 @@ pub struct SceneView {
     pub time: f32,
 }
 
-/// The debug UI for one frame, as egui produced it.
+/// What goes over the scene for one frame.
 pub struct UiFrame<'a> {
+    /// Drawn with the art from [`Renderer::load_ui`]; without any, not at all.
+    pub canvas: &'a im_ui::Canvas,
+    pub egui: EguiFrame<'a>,
+}
+
+/// The debug UI for one frame, as egui produced it.
+pub struct EguiFrame<'a> {
     pub primitives: &'a [egui::ClippedPrimitive],
     /// Drained by [`Renderer::render`] as it applies the changes.
     pub textures_delta: &'a mut egui::TexturesDelta,
@@ -137,6 +145,8 @@ struct Frame {
     instances: Buffer,
     particles: Buffer,
     marks: Buffer,
+    ui_vertices: Buffer,
+    ui_indices: Buffer,
     uniforms: Buffer,
     sets: Sets,
     timer: Timer,
@@ -155,6 +165,8 @@ struct Sets {
     /// Reads each bloom level.
     bloom: Vec<vk::DescriptorSet>,
     tonemap: vk::DescriptorSet,
+    /// Null until there is art.
+    ui: vk::DescriptorSet,
 }
 
 /// How much there is to draw besides models.
@@ -209,6 +221,7 @@ pub struct Renderer {
     descriptors: vk::DescriptorPool,
     linear_clamp: vk::Sampler,
     shadow_sampler: vk::Sampler,
+    ui_sheets: Option<Sheets>,
     gpu_times: Vec<PassTime>,
     terrain: Option<GpuMesh>,
     models: Option<GpuModels>,
@@ -255,6 +268,7 @@ impl Renderer {
                         extent,
                         usage: vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
                         samples: vk::SampleCountFlags::TYPE_1,
+                        levels: 1,
                     },
                 )?;
                 Output::Offscreen { image, extent }
@@ -274,6 +288,7 @@ impl Renderer {
                 extent: vk::Extent2D { width: ATLAS_SIZE, height: ATLAS_SIZE },
                 usage: vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
                 samples: vk::SampleCountFlags::TYPE_1,
+                levels: 1,
             },
         )?;
         let ground_marks = Image::new(
@@ -285,6 +300,7 @@ impl Renderer {
                 extent: vk::Extent2D { width: MARKS_SIZE, height: MARKS_SIZE },
                 usage: vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
                 samples: vk::SampleCountFlags::TYPE_1,
+                levels: 1,
             },
         )?;
         let map_size = terrain.vertices.iter().map(|v| v.position[0]).fold(1.0, f32::max);
@@ -322,6 +338,8 @@ impl Renderer {
             let instances = instance_buffer::<ModelInstance>(device, allocator_ref, "models", 1024)?;
             let particles = instance_buffer::<Particle>(device, allocator_ref, "particles", 1024)?;
             let marks = instance_buffer::<Mark>(device, allocator_ref, "marks", 64)?;
+            let ui_vertices = instance_buffer::<im_ui::Vertex>(device, allocator_ref, "ui vertices", 1 << 14)?;
+            let ui_indices = instance_buffer::<u32>(device, allocator_ref, "ui indices", 1 << 16)?;
             let uniforms = Buffer::new(
                 device,
                 allocator_ref,
@@ -338,6 +356,8 @@ impl Renderer {
                 instances,
                 particles,
                 marks,
+                ui_vertices,
+                ui_indices,
                 uniforms,
                 sets: Sets::default(),
                 timer: Timer::new(device, ctx.timestamp_period.is_some())?,
@@ -385,6 +405,7 @@ impl Renderer {
             descriptors,
             linear_clamp,
             shadow_sampler,
+            ui_sheets: None,
             gpu_times: Vec::new(),
             terrain: Some(terrain_mesh),
             models: Some(models),
@@ -434,9 +455,29 @@ impl Renderer {
                 bloom_source: screen_set(light, light)?,
                 bloom: targets.bloom.iter().map(|b| screen_set(b.view, b.view)).collect::<Result<_>>()?,
                 tonemap: screen_set(light, targets.bloom[0].view)?,
+                ui: match &self.ui_sheets {
+                    Some(s) => set(screen, &s.bindings())?,
+                    None => vk::DescriptorSet::null(),
+                },
             };
         }
         Ok(())
+    }
+
+    /// Gives the UI its pictures and letters, in place of any it had.
+    pub fn load_ui(&mut self, art: &im_ui::Art) -> Result<()> {
+        // SAFETY: plain wait.
+        unsafe { self.ctx.device.device_wait_idle()? };
+        let sheets = Sheets::new(&self.ctx, &mut self.allocator(), art)?;
+        if let Some(old) = self.ui_sheets.replace(sheets) {
+            old.destroy(&self.ctx.device, &mut self.allocator());
+        }
+        self.write_sets()
+    }
+
+    /// Wipes scorches and tracks off the ground, for a new match.
+    pub fn clear_marks(&mut self) {
+        self.marks_ready = false;
     }
 
     /// What the GPU spent on each pass of a recent frame; empty if it can't say.
@@ -503,7 +544,7 @@ impl Renderer {
             profiling::scope!("upload ui textures");
             let egui = self.egui.as_mut().expect("egui exists");
             // egui 0.36 can send several deltas per texture; they apply in order.
-            for (id, deltas) in ui.textures_delta.set.drain() {
+            for (id, deltas) in ui.egui.textures_delta.set.drain() {
                 for delta in &deltas {
                     egui.set_texture(self.ctx.queue, self.upload_pool, id, delta)?;
                 }
@@ -541,7 +582,11 @@ impl Renderer {
 
         effects::brightest(&mut scene.lights);
         effects::sort_back_to_front(&mut scene.particles, view.camera_position);
-        self.reserve(frame_index, scene)?;
+        self.reserve(frame_index, scene, ui.as_ref().map(|ui| ui.canvas))?;
+        if let Some(ui) = &ui {
+            self.frames[frame_index].ui_vertices.write(&ui.canvas.vertices);
+            self.frames[frame_index].ui_indices.write(&ui.canvas.indices);
+        }
         self.frames[frame_index].particles.write(&scene.particles);
         self.frames[frame_index].marks.write(&scene.marks);
         self.counts = Counts { particles: scene.particles.len() as u32, marks: scene.marks.len() as u32 };
@@ -559,7 +604,7 @@ impl Renderer {
         self.record(frame_index, &output, ui.as_ref())?;
         self.marks_ready = true;
         if let Some(ui) = &mut ui {
-            self.frames[frame_index].textures_to_free.extend(ui.textures_delta.free.drain());
+            self.frames[frame_index].textures_to_free.extend(ui.egui.textures_delta.free.drain());
         }
 
         let frame = &self.frames[frame_index];
@@ -696,8 +741,11 @@ impl Renderer {
                 (Pass::Ui, Some(ui)) => {
                     let color = [attachment(output.view, vk::AttachmentLoadOp::LOAD)];
                     begin_rendering(device, cmd, output.extent, &color, None);
+                    if self.ui_sheets.is_some() {
+                        self.draw_ui(&self.frames[frame_index], ui.canvas, output.extent);
+                    }
                     let egui = self.egui.as_mut().expect("egui exists");
-                    egui.cmd_draw(cmd, output.extent, ui.pixels_per_point, ui.primitives)?;
+                    egui.cmd_draw(cmd, output.extent, ui.egui.pixels_per_point, ui.egui.primitives)?;
                     // SAFETY: matches the begin above.
                     unsafe { device.cmd_end_rendering(cmd) };
                 }
@@ -855,6 +903,33 @@ impl Renderer {
         }
     }
 
+    fn draw_ui(&self, frame: &Frame, canvas: &im_ui::Canvas, extent: vk::Extent2D) {
+        let (device, cmd) = (&self.ctx.device, frame.cmd);
+        self.bind(cmd, self.pipelines.screen.layout, frame.sets.ui);
+        // SAFETY: called inside a pass with matching attachments, with live
+        // buffers that hold all of `canvas`.
+        unsafe {
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipelines.ui);
+            device.cmd_bind_vertex_buffers(cmd, 0, &[frame.ui_vertices.handle], &[0]);
+            device.cmd_bind_index_buffer(cmd, frame.ui_indices.handle, 0, vk::IndexType::UINT32);
+            for batch in &canvas.batches {
+                let limit = [extent.width, extent.height, extent.width, extent.height];
+                let edge = |i: usize| (batch.clip[i].round().max(0.0) as u32).min(limit[i]);
+                let (left, top, right, bottom) = (edge(0), edge(1), edge(2), edge(3));
+                if right <= left || bottom <= top {
+                    continue;
+                }
+                let scissor = vk::Rect2D {
+                    offset: vk::Offset2D { x: left as i32, y: top as i32 },
+                    extent: vk::Extent2D { width: right - left, height: bottom - top },
+                };
+                device.cmd_set_scissor(cmd, 0, &[scissor]);
+                device.cmd_draw_indexed(cmd, batch.indices.len() as u32, 1, batch.indices.start, 0, 0);
+            }
+        }
+        set_area(device, cmd, vk::Rect2D { offset: vk::Offset2D::default(), extent });
+    }
+
     fn draw_screen(&self, cmd: vk::CommandBuffer, pipeline: vk::Pipeline, set: vk::DescriptorSet, params: [f32; 4]) {
         let layout = self.pipelines.screen.layout;
         self.bind(cmd, layout, set);
@@ -953,15 +1028,18 @@ impl Renderer {
         Ok(false)
     }
 
-    /// Makes a frame's instance buffers big enough for `scene`. Its fence must have been waited on.
-    fn reserve(&mut self, frame_index: usize, scene: &DrawList) -> Result<()> {
+    /// Makes a frame's buffers big enough for `scene` and the UI. Its fence must have been waited on.
+    fn reserve(&mut self, frame_index: usize, scene: &DrawList, ui: Option<&im_ui::Canvas>) -> Result<()> {
         let device = self.ctx.device.clone();
         let shared = self.allocator.clone().expect("allocator exists until drop");
         let mut allocator = shared.lock().expect("allocator lock");
         let frame = &mut self.frames[frame_index];
         grow::<ModelInstance>(&device, &mut allocator, &mut frame.instances, "models", scene.len())?;
         grow::<Particle>(&device, &mut allocator, &mut frame.particles, "particles", scene.particles.len())?;
-        grow::<Mark>(&device, &mut allocator, &mut frame.marks, "marks", scene.marks.len())
+        grow::<Mark>(&device, &mut allocator, &mut frame.marks, "marks", scene.marks.len())?;
+        let (vertices, indices) = ui.map_or((0, 0), |c| (c.vertices.len(), c.indices.len()));
+        grow::<im_ui::Vertex>(&device, &mut allocator, &mut frame.ui_vertices, "ui vertices", vertices)?;
+        grow::<u32>(&device, &mut allocator, &mut frame.ui_indices, "ui indices", indices)
     }
 }
 
@@ -992,6 +1070,8 @@ impl Drop for Renderer {
                 frame.instances.destroy(device, allocator);
                 frame.particles.destroy(device, allocator);
                 frame.marks.destroy(device, allocator);
+                frame.ui_vertices.destroy(device, allocator);
+                frame.ui_indices.destroy(device, allocator);
                 frame.uniforms.destroy(device, allocator);
             }
             if let Some(mesh) = self.terrain.take() {
@@ -1001,6 +1081,9 @@ impl Drop for Renderer {
             if let Some(models) = self.models.take() {
                 models.vertices.destroy(device, allocator);
                 models.indices.destroy(device, allocator);
+            }
+            if let Some(sheets) = self.ui_sheets.take() {
+                sheets.destroy(device, allocator);
             }
             self.pipelines.destroy(device);
             device.destroy_descriptor_pool(self.descriptors, None);
@@ -1038,7 +1121,7 @@ struct OutputImage {
 
 /// What a descriptor slot after the uniforms holds.
 #[derive(Clone, Copy)]
-enum Binding {
+pub enum Binding {
     Image(vk::ImageView),
     Sampler(vk::Sampler),
 }
@@ -1142,10 +1225,11 @@ fn set_area(device: &ash::Device, cmd: vk::CommandBuffer, area: vk::Rect2D) {
     }
 }
 
-/// A buffer the CPU fills each frame with up to `capacity` instances.
+/// A buffer the CPU fills each frame with up to `capacity` instances, vertices or indices.
 fn instance_buffer<T>(device: &ash::Device, allocator: &mut Allocator, name: &str, capacity: usize) -> Result<Buffer> {
     let size = (capacity * size_of::<T>()) as u64;
-    Buffer::new(device, allocator, name, size, vk::BufferUsageFlags::VERTEX_BUFFER, MemoryLocation::CpuToGpu)
+    let usage = vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER;
+    Buffer::new(device, allocator, name, size, usage, MemoryLocation::CpuToGpu)
 }
 
 /// Replaces `buffer` if it cannot hold `count` instances. The GPU must be done with it.

@@ -24,10 +24,12 @@ const BLOOM_UP: &[u8] = shader!("bloom_up");
 const PARTICLE: &[u8] = shader!("particle");
 const MARK: &[u8] = shader!("mark");
 const TONEMAP: &[u8] = shader!("tonemap");
+const UI: &[u8] = shader!("ui");
 
 /// Vertex inputs as (shader location, format, byte offset), those that say where things are first.
 type Inputs<const N: usize> = [(u32, vk::Format, u32); N];
 const F1: vk::Format = vk::Format::R32_SFLOAT;
+const F2: vk::Format = vk::Format::R32G32_SFLOAT;
 const F3: vk::Format = vk::Format::R32G32B32_SFLOAT;
 const F4: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
 const TERRAIN_VERTEX: Inputs<2> = [(0, F3, 0), (1, F3, 12)];
@@ -35,6 +37,7 @@ const MODEL_VERTEX: Inputs<5> = [(0, F3, 0), (1, F3, 12), (2, F4, 24), (3, F4, 4
 const MODEL_INSTANCE: Inputs<6> = [(5, F4, 0), (6, F4, 16), (7, F4, 32), (8, F4, 48), (9, F4, 64), (10, F1, 80)];
 const PARTICLE_INSTANCE: Inputs<4> = [(0, F4, 0), (1, F4, 16), (2, F4, 32), (3, F4, 48)];
 const MARK_INSTANCE: Inputs<2> = [(0, F4, 0), (1, F4, 16)];
+const UI_VERTEX: Inputs<4> = [(0, F2, 0), (1, F2, 8), (2, F4, 16), (3, F1, 32)];
 
 /// Bytes of push constants every pipeline accepts: one `vec4`.
 pub const PUSH_SIZE: u32 = 16;
@@ -98,6 +101,7 @@ enum Input {
     Particle,
     /// One [`Mark`] per quad.
     Mark,
+    Ui,
 }
 
 /// How a pipeline treats the depth buffer.
@@ -145,7 +149,7 @@ pub struct Pipelines {
     /// Things in the world: shadow map, comparison sampler, occlusion, marks on
     /// the ground, sampler, depth.
     pub scene: Interface,
-    /// Full-screen passes: two images and a sampler.
+    /// Full-screen passes and the UI: two images and a sampler.
     pub screen: Interface,
     pub terrain: Solid,
     pub models: Solid,
@@ -157,6 +161,7 @@ pub struct Pipelines {
     pub bloom_down: vk::Pipeline,
     pub bloom_up: vk::Pipeline,
     pub tonemap: vk::Pipeline,
+    pub ui: vk::Pipeline,
 }
 
 impl Pipelines {
@@ -180,18 +185,12 @@ impl Pipelines {
                 color: make(c"vs_main", Some(HDR_FORMAT), Depth::Test, SAMPLES)?,
             })
         };
-        let full = |spv, format, blend| {
-            let spec = Spec {
-                spv,
-                vertex: c"vs_main",
-                color: Some(format),
-                input: Input::Screen,
-                depth: Depth::None,
-                samples: one,
-                blend,
-            };
+        let drawn = |spv, format, input, blend| {
+            let spec =
+                Spec { spv, vertex: c"vs_main", color: Some(format), input, depth: Depth::None, samples: one, blend };
             create(device, screen.layout, &spec)
         };
+        let full = |spv, format, blend| drawn(spv, format, Input::Screen, blend);
         let sky = Spec {
             spv: SKY,
             vertex: c"vs_main",
@@ -217,6 +216,7 @@ impl Pipelines {
             bloom_down: full(BLOOM_DOWN, HDR_FORMAT, Blend::Replace)?,
             bloom_up: full(BLOOM_UP, HDR_FORMAT, Blend::Add)?,
             tonemap: full(TONEMAP, output, Blend::Replace)?,
+            ui: drawn(UI, output, Input::Ui, Blend::Over)?,
             scene,
             screen,
         })
@@ -224,8 +224,17 @@ impl Pipelines {
 
     pub fn destroy(&self, device: &ash::Device) {
         let solids = [&self.terrain, &self.models].into_iter().flat_map(|s| [s.shadow, s.depth, s.color]);
-        let rest =
-            [self.sky, self.particles, self.marks, self.ao, self.ao_blur, self.bloom_down, self.bloom_up, self.tonemap];
+        let rest = [
+            self.sky,
+            self.particles,
+            self.marks,
+            self.ao,
+            self.ao_blur,
+            self.bloom_down,
+            self.bloom_up,
+            self.tonemap,
+            self.ui,
+        ];
         for pipeline in solids.chain(rest) {
             // SAFETY: the caller guarantees nothing uses it any more.
             unsafe { device.destroy_pipeline(pipeline, None) };
@@ -268,6 +277,7 @@ fn create(device: &ash::Device, layout: vk::PipelineLayout, spec: &Spec) -> Resu
         }
         Input::Particle => binding(size_of::<Particle>(), Rate::INSTANCE, &PARTICLE_INSTANCE),
         Input::Mark => binding(size_of::<Mark>(), Rate::INSTANCE, &MARK_INSTANCE),
+        Input::Ui => binding(size_of::<im_ui::Vertex>(), Rate::VERTEX, &UI_VERTEX),
     }
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)

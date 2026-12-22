@@ -72,7 +72,7 @@ fn an_unfinished_factory_takes_no_orders() {
     assert!(w.building(factory).unwrap().queue.is_empty());
     run(&mut w, BuildingKind::Factory.build_ticks());
     order(&mut w, 0, produce);
-    assert_eq!(w.building(factory).unwrap().queue, vec![UnitKind::Rifleman]);
+    assert_eq!(w.building(factory).unwrap().queue[0].kind, UnitKind::Rifleman);
 }
 
 #[test]

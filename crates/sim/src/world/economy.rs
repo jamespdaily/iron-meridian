@@ -186,6 +186,14 @@ pub fn faces_east(player: PlayerId) -> bool {
     player == 0
 }
 
+/// A unit waiting to be built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Queued {
+    /// Its own for as long as the building stands, wherever it is in the queue.
+    pub number: u32,
+    pub kind: UnitKind,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Building {
     pub kind: BuildingKind,
@@ -201,7 +209,9 @@ pub struct Building {
     pub rally: FVec2,
     pub rally_field: FieldId,
     /// Units waiting to be built, the one in progress first.
-    pub queue: Vec<UnitKind>,
+    pub queue: Vec<Queued>,
+    /// The number the next unit queued gets.
+    pub next_number: u32,
     /// Ticks spent on the first unit in the queue.
     pub progress: u32,
     /// Crude waiting to be refined.
@@ -360,6 +370,7 @@ impl World {
                 rally,
                 rally_field,
                 queue: Vec::new(),
+                next_number: 0,
                 progress: 0,
                 crude: 0,
                 refine_timer: 0,
@@ -471,18 +482,24 @@ impl World {
                 if open && b.kind.produces().contains(kind) && b.queue.len() < QUEUE_LIMIT && affordable {
                     *fuel -= stats.cost;
                     *command -= stats.command;
-                    b.queue.push(*kind);
+                    b.queue.push(Queued { number: b.next_number, kind: *kind });
+                    b.next_number += 1;
                 }
             }
-            Order::CancelProduction { building } => {
+            Order::CancelProduction { building, number } => {
                 if !own(self, *building) {
                     return true;
                 }
                 let Some(b) = self.buildings.get_mut(*building) else { return true };
-                if let Some(kind) = b.queue.pop() {
-                    self.fuel[player as usize] += kind.stats().cost;
-                    self.command[player as usize] += kind.stats().command;
-                    if b.queue.is_empty() {
+                let place = match number {
+                    Some(n) => b.queue.iter().position(|q| q.number == *n),
+                    None => b.queue.len().checked_sub(1),
+                };
+                if let Some(i) = place {
+                    let stats = b.queue.remove(i).kind.stats();
+                    self.fuel[player as usize] += stats.cost;
+                    self.command[player as usize] += stats.command;
+                    if i == 0 {
                         b.progress = 0;
                     }
                 }
@@ -670,7 +687,7 @@ impl World {
         let sites: Vec<Entity> = self.buildings.iter().filter(|(_, b)| !b.queue.is_empty()).map(|(e, _)| e).collect();
         for site in sites {
             let Some(b) = self.buildings.get_mut(site) else { continue };
-            let kind = b.queue[0];
+            let kind = b.queue[0].kind;
             let stats = kind.stats();
             if b.progress < stats.build_ticks {
                 b.progress += 1;

@@ -102,7 +102,7 @@ impl PushAi {
                     buy(UnitKind::Truck, orders);
                 }
                 BuildingKind::Factory if !saving && building.is_complete() && building.queue.len() < FACTORY_QUEUE => {
-                    let queued_tanks = building.queue.iter().filter(|k| **k == UnitKind::Tank).count();
+                    let queued_tanks = building.queue.iter().filter(|q| q.kind == UnitKind::Tank).count();
                     let want_tank = (tanks + queued_tanks) * RIFLEMEN_PER_TANK < riflemen;
                     // Riflemen are cheap enough to eat a tank's fuel before it
                     // adds up, so once a tank is due, wait for it.

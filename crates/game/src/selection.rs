@@ -50,6 +50,10 @@ impl Selection {
         }
     }
 
+    pub fn group(&self, group: usize) -> &[Entity] {
+        &self.groups[group]
+    }
+
     pub fn assign_group(&mut self, group: usize) {
         self.groups[group] = self.units.clone();
     }

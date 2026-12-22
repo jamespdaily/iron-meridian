@@ -1,0 +1,256 @@
+// The Diesel Bloc's battle screen: factory-poster print. Yellow is for what
+// you can use, red only for the enemy and danger. Lengths are units; the
+// screen is at least 1920 by 1080 of them.
+(
+    styles: {
+        "body": (font: "archivo-bold", size: 25, line: 31, color: "#efe6cc"),
+        "dela": (font: "dela"),
+        "soot": (color: "#17160f"),
+        "sulphur": (color: "#f2c511"),
+        "row": (run: Across, align: Center),
+        "print": (fill: "#efe6cc", edge: (6, "#17160f"), color: "#17160f"),
+        "sulphur-print": (fill: "#f2c511", edge: (6, "#17160f"), color: "#17160f"),
+        "whole": (left: 0, top: 0, right: 0, bottom: 0),
+
+        // The bar along the top.
+        "amount": (font: "dela", size: 44, line: 78),
+        "unit": (margin: (6, 0, 0, 10), line: 78, size: 25),
+        "cell": (top: 5, run: Across),
+        "title": (font: "dela", size: 43, line: 48),
+        "title-long": (font: "dela", size: 27, line: 48),
+
+        // Cards and what is on them.
+        "card": (width: 196, height: 252, fill: "#efe6cc", edge: (6, "#17160f"), color: "#17160f",
+            lift: (0, -22), hot_fill: "#f2c511", glide: true, enter: (0, 220)),
+        "narrow": (width: 168),
+        "card-off": (fill: "#a39d86", hot_fill: "#a39d86", lift: (0, 0)),
+        "tilt": (turn: -1.6),
+        "card-name": (left: -3, right: -3, bottom: -4, height: 66, fill: "#17160f", ghost: true,
+            pad: (14, 0, 0, 17), font: "dela", size: 23, line: 32, color: "#efe6cc"),
+        "key": (left: 10, top: -22, width: 56, height: 56, shape: Round(28), fill: "#17160f",
+            edge: (4, "#f2c511"), justify: Center, align: Center),
+        "key-text": (font: "dela", size: 23, line: 30, color: "#f2c511"),
+        "order": (width: 214, height: 84, margin: (110, 0, 0, 0), lift: (0, -8), hot_fill: "#f2c511",
+            run: Across, align: Center, gap: 14, pad: (0, 14, 0, 16), enter: (0, 160)),
+
+        // Crates on the line.
+        "crate": (width: 64, height: 62, fill: "#efe6cc", glide: true, enter: (-90, 0), leave: (70, 0),
+            hot_fill: "#f2c511", clip: true, lift: (0, -6)),
+        "crate-first": (width: 104, height: 62),
+
+        // Tooltips.
+        "tip-card": (width: 430, turn: -1.5, enter: (0, 18), shadow: (10, 30, "#00000080")),
+        "tip-note": (width: 370, turn: 1.4, enter: (14, 0), pad: (16, 20, 20, 20), shadow: (8, 24, "#00000080")),
+        "tip-title": (font: "dela", size: 27, line: 38),
+        "tip-text": (font: "archivo", size: 25, line: 31),
+        "stat": (font: "dela", size: 38, line: 46),
+
+        // The boxes that stop the game.
+        "scrim": (fill: "#0b0a06a0", justify: Center, align: Center),
+        "notice": (width: 720, enter: (0, 60), turn: -1, shadow: (18, 60, "#000000c0")),
+        "button": (height: 92, fill: "#17160f", hot_fill: "#f2c511", color: "#f2c511", hot_color: "#17160f",
+            shape: Slant(20), justify: Center, align: Center, lift: (0, -4)),
+        "button-text": (font: "dela", size: 34, line: 44),
+    },
+
+    screens: {
+        "hud": (class: "body", children: [
+            // Crude goes in at one end and fuel comes out of the other.
+            (style: (left: 0, right: 0, top: 0, justify: Center, run: Across), children: [
+                (style: (width: 980, height: 98), children: [
+                    (style: (left: 0, top: 0, width: 980, height: 88, fill: "#17160f", shape: Taper(44))),
+                    (style: (left: 44, top: 88, width: 892, height: 10, fill: "#f2c511", shape: Taper(5))),
+                    (style: (left: 62, top: 14, width: 84), tip: "crude", children: [
+                        (class: "dela", text: "{crude}", style: (size: 27, line: 32)),
+                        (text: "crude", style: (line: 27)),
+                    ]),
+                    (style: (left: 148, top: 20, width: 96, height: 48), paint: "flow"),
+                    (class: "cell sulphur", style: (left: 262), tip: "fuel", children: [
+                        (class: "amount", text: "{fuel}"),
+                        (class: "unit", text: "fuel"),
+                    ]),
+                    (class: "cell", style: (left: 490), tip: "command", children: [
+                        (class: "amount", text: "{command}"),
+                        (class: "unit", text: "command"),
+                    ]),
+                    (class: "cell {supply_state}", style: (left: 714), tip: "supply", children: [
+                        (class: "amount", text: "{supply}"),
+                        (class: "dela", text: "/{cap}", style: (size: 28, line: 86)),
+                        (class: "unit", text: "supply"),
+                    ]),
+                ]),
+            ]),
+
+            // The warning lamp and a torn strip.
+            (when: "alert", act: "jump", tip: "alert",
+                style: (left: 20, top: 14, height: 84, enter: (-560, 0), run: Across, align: Center), children: [
+                (style: (margin: (0, 0, 0, 8), height: 60, pad: (0, 32, 0, 84), fill: "#efe6cc", turn: -2, justify: Center,
+                    shape: Poly([(0, 0), (1, 0), (0.985, 0.25), (1, 0.5), (0.98, 0.75), (1, 1), (0, 1)]),
+                    hot_fill: "#f2c511"), children: [
+                    (class: "dela soot", text: "{alert}", style: (size: 25, line: 32)),
+                ]),
+                (style: (left: 0, top: 0, width: 84, height: 84), paint: "lamp"),
+            ]),
+
+            // What the next click does, while it does something special.
+            (style: (left: 0, right: 0, top: 128, justify: Center, run: Across), children: [
+                (when: "hint", class: "print row", style: (pad: (10, 28, 12, 28), gap: 22, turn: -0.6, enter: (0, -60)), children: [
+                    (class: "dela", text: "{hint}", style: (size: 27, line: 36)),
+                    (text: "{hint_more}"),
+                ]),
+            ]),
+
+            // The works along the bottom, for whatever is selected.
+            (when: "panel", style: (left: 250, bottom: 0, height: 230, run: Across, pad: (0, 100, 0, 106), enter: (0, 300)), children: [
+                (class: "whole", style: (fill: "#17160f", shape: Poly([(0, 1), (0.068, 0.17), (0.937, 0.07), (1, 1)]))),
+                (class: "whole", style: (ghost: true, fill: "#efe6cc",
+                    shape: Poly([(0.068, 0.17), (0.937, 0.07), (0.9403, 0.122), (0.064, 0.226)]))),
+                (style: (width: 306, height: 186, margin: (-28, 28, 0, 0), fill: "#f2c511", pad: (22, 0, 0, 38),
+                    shape: Poly([(0.24, 0), (1, 0.04), (0.84, 1), (0, 0.96)])), children: [
+                    (class: "{title_size} soot", text: "{title}", style: (margin: (0, 0, 0, 14))),
+                    (paint: "tally", arg: "{tally}", style: (width: 214, height: 26, margin: (8, 0, 8, 2))),
+                    (class: "soot", text: "{subtitle}"),
+                ]),
+
+                // What a building offers.
+                (when: "cards", style: (run: Across, gap: 24, margin: (-54, 34, 0, 0)), children: [
+                    (each: "cards", class: "card tilt {cards_size} {state}", act: "choose", off: "refusal", tip: "choice", children: [
+                        (image: "{art}", class: "whole", style: (ghost: true, top: 44, bottom: 62, left: 8, right: 4, fit: Whole)),
+                        (class: "card-name", text: "{name}"),
+                        (class: "dela", text: "{cost}", style: (right: 10, top: 2, size: 34, line: 44)),
+                        (class: "key", style: (ghost: true), children: [(class: "key-text", text: "{key}")]),
+                    ]),
+                ]),
+                (when: "refinery", style: (width: 420, margin: (64, 20, 0, 0)), children: [
+                    (class: "dela sulphur", text: "{refining} crude", style: (size: 38, line: 50)),
+                    (text: "waiting to be refined. Trucks bring more by themselves."),
+                ]),
+
+                // The line: work moves left to right, under the press.
+                (when: "line", style: (width: 428, height: 230), children: [
+                    (when: "next", text: "Next off the line", style: (left: 4, top: 40)),
+                    (when: "!next", text: "The line is idle", style: (left: 4, top: 40)),
+                    (when: "next", class: "dela sulphur", text: "{next}", style: (left: 4, top: 70, size: 27, line: 34, width: 280)),
+                    (style: (left: 0, bottom: 84, width: 396, height: 62, run: Back, gap: 8), children: [
+                        (each: "queue", class: "crate {place}", act: "cancel", tip: "crate", children: [
+                            (image: "{art}", class: "whole", style: (ghost: true, left: 4, right: 4, top: 4, fit: Whole)),
+                        ]),
+                    ]),
+                    (paint: "press", style: (left: 284, top: 28, width: 120, height: 66)),
+                    (paint: "belt", style: (left: 4, top: 146, width: 420, height: 34)),
+                    (when: "next", text: "Click a crate to cancel it", style: (left: 4, top: 186, size: 23)),
+                ]),
+
+                // Units, by kind. Clicking one keeps only that kind.
+                (when: "squad", style: (run: Across, gap: 22), children: [
+                    (style: (run: Across, gap: 20, margin: (-22, 12, 0, 0)), children: [
+                        (each: "troops", class: "card tilt", act: "only", style: (width: 158, height: 216), children: [
+                            (image: "{art}", class: "whole", style: (ghost: true, top: 36, bottom: 54, left: 6, right: 4, fit: Whole)),
+                            (class: "card-name", text: "{name}", style: (height: 54, pad: (10, 0, 0, 12), size: 21)),
+                            (class: "dela", text: "{count}", style: (left: 12, top: 0, size: 34, line: 46)),
+                        ]),
+                    ]),
+                    (when: "!unarmed", class: "print order", act: "attack", tip: "attack", children: [
+                        (class: "dela", text: "F", style: (size: 36, line: 46)),
+                        (text: "Attack-move"),
+                    ]),
+                    (class: "print order", act: "stop", tip: "stop", style: (width: 130), children: [
+                        (class: "dela", text: "X", style: (size: 36, line: 46)),
+                        (text: "Stop"),
+                    ]),
+                ]),
+            ]),
+
+            (paint: "map", style: (left: 14, bottom: 12, width: 340, height: 340)),
+
+            // Control groups, like shift boards.
+            (style: (right: 24, bottom: 28, gap: 18), children: [
+                (each: "groups", class: "print", act: "group", tip: "group",
+                    style: (width: 200, height: 96, run: Across, align: Center, gap: 14, pad: (0, 10, 0, 14),
+                        glide: true, enter: (240, 0), lift: (-12, 0), hot_fill: "#f2c511", turn: 0.8), children: [
+                    (class: "dela", text: "{id}", style: (size: 62, line: 80)),
+                    (text: "{label}"),
+                ]),
+            ]),
+        ]),
+
+        "pause": (class: "body scrim", children: [
+            (class: "print notice", style: (pad: (40, 56, 52, 56), gap: 20), children: [
+                (class: "dela", text: "Work stopped", style: (size: 62, line: 80)),
+                (text: "The match waits for you.", style: (margin: (0, 0, 12, 0))),
+                (class: "button", act: "resume", children: [(class: "button-text", text: "Back to work")]),
+                (class: "button", act: "leave", children: [(class: "button-text", text: "Leave the battle")]),
+                (class: "button", act: "quit", children: [(class: "button-text", text: "Quit the game")]),
+            ]),
+        ]),
+
+        "over": (class: "body scrim", children: [
+            (class: "notice {result}", style: (pad: (40, 56, 52, 56), gap: 20), children: [
+                (class: "dela", text: "{verdict}", style: (size: 96, line: 116)),
+                (text: "{line}", style: (size: 32, line: 40, margin: (0, 0, 20, 0))),
+                (class: "button", act: "again", children: [(class: "button-text", text: "Another shift")]),
+                (class: "button", act: "leave", children: [(class: "button-text", text: "Back to menu")]),
+            ]),
+        ]),
+    },
+
+    tips: {
+        // A works order for whatever the card offers.
+        "choice": (class: "body print tip-card", children: [
+            (style: (left: 0, top: 0, width: 430, height: 178, fill: "#f2c511", shape: Poly([(0, 0), (1, 0), (1, 0.62), (0, 1)]))),
+            (image: "{art}", style: (height: 214, margin: (-34, 20, 0, 20), fit: Whole)),
+            (style: (pad: (12, 22, 18, 22), gap: 8), children: [
+                (style: (run: Across, justify: Between, align: End), children: [
+                    (class: "dela", text: "{name}", style: (size: 42, line: 52)),
+                    (text: "{seconds} seconds", style: (line: 40)),
+                ]),
+                (class: "tip-text", text: "{about}"),
+                (when: "refusal", style: (fill: "#17160f", color: "#f2c511", pad: (6, 14, 8, 14), place: Start), children: [
+                    (text: "{refusal}"),
+                ]),
+                (style: (height: 5, fill: "#17160f", margin: (6, 0, 0, 0))),
+                (style: (run: Across, justify: Between), children: [
+                    (tip: "fuel", children: [(class: "stat", text: "{cost}"), (text: "Fuel")]),
+                    (when: "card_command", tip: "command", children: [
+                        (class: "stat", text: "{card_command}"),
+                        (text: "Command"),
+                        (style: (height: 5, fill: "#17160f")),
+                    ]),
+                    (when: "card_supply", tip: "supply", children: [(class: "stat", text: "{card_supply}"), (text: "Supply")]),
+                ]),
+            ]),
+        ]),
+        "crude": (class: "body sulphur-print tip-note", children: [
+            (class: "tip-title", text: "Crude"),
+            (class: "tip-text", text: "Delivered by trucks and waiting to be refined into fuel. If it piles up, build another refinery."),
+        ]),
+        "fuel": (class: "body sulphur-print tip-note", children: [
+            (class: "tip-title", text: "Fuel"),
+            (class: "tip-text", text: "Pays for everything. Trucks haul crude to your refineries, which turn it into fuel."),
+        ]),
+        "command": (class: "body sulphur-print tip-note", children: [
+            (class: "tip-title", text: "Command Points"),
+            (class: "tip-text", text: "Earned by holding capture points on the map. Tanks need them; riflemen don’t."),
+        ]),
+        "supply": (class: "body sulphur-print tip-note", children: [
+            (class: "tip-title", text: "Supply"),
+            (class: "tip-text", text: "How much of an army you can keep. Every capture point you hold raises the limit."),
+        ]),
+        "alert": (class: "body print tip-note", children: [(class: "tip-text", text: "Click, or press Space, to look there.")]),
+        "crate": (class: "body print tip-note", style: (width: 300), children: [
+            (class: "tip-title", text: "{name}"),
+            (class: "tip-text", text: "Click to cancel it and get back everything it cost."),
+        ]),
+        "attack": (class: "body print tip-note", children: [
+            (class: "tip-title", text: "Attack-move"),
+            (class: "tip-text", text: "Go somewhere and fight whatever is met on the way. An ordinary right-click move doesn’t stop to fight."),
+        ]),
+        "stop": (class: "body print tip-note", children: [
+            (class: "tip-title", text: "Stop"),
+            (class: "tip-text", text: "Halt and forget the last order."),
+        ]),
+        "group": (class: "body print tip-note", children: [
+            (class: "tip-text", text: "Group {id}. Press {id} to select it, twice to go there. Ctrl+{id} puts whatever is selected in it."),
+        ]),
+    },
+)

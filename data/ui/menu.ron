@@ -1,0 +1,171 @@
+// The screens before a battle: a street wall with the war on it, and three
+// posters side by side of which one opens out. Each faction speaks in its own print.
+(
+    styles: {
+        "body": (font: "archivo-bold", size: 25, line: 31, color: "#efe6cc"),
+        "whole": (left: 0, top: 0, right: 0, bottom: 0),
+        "item": (place: Start, font: "alfa", size: 52, line: 62, color: "#f1e6cb", hot_color: "#17160f",
+            fill: "#efe6cc00", hot_fill: "#efe6cc", pad: (6, 36, 8, 22), lift: (10, 0),
+            shape: Poly([(0, 0.03), (0.99, 0), (1, 0.22), (0.986, 0.44), (1, 0.7), (0.99, 1), (0.006, 0.97), (0, 0.6)])),
+        "item-main": (size: 60, line: 70, color: "#17160f", fill: "#efe6cc", hot_fill: "#f2c511", turn: -1.5,
+            margin: (2, 0, 6, 0)),
+        "item-off": (color: "#f1e6cb80"),
+        "paste": (width: 564, height: 792, shadow: (18, 34, "#000000a0"), lift: (0, -14)),
+        "note": (width: 360, turn: 1.2, enter: (14, 0), pad: (14, 20, 18, 20), fill: "#f2c511",
+            edge: (6, "#17160f"), color: "#17160f", shadow: (8, 24, "#00000080")),
+
+        "panel": (glide: true, clip: true, height: "100%", fill: "#17160f"),
+        "shut": (width: "18.75%"),
+        "open": (width: "62.5%"),
+        "poster": (top: 0, height: "100%", width: 769, fit: Cover, glide: true),
+        "poster-shut": (left: -204),
+        "poster-open": (left: 0),
+        "plate": (left: 0, right: 0, bottom: 0, height: 268, enter: (0, 268)),
+        "info": (left: 769, right: 0, top: 0, bottom: 0, enter: (60, 0), pad: (40, 30, 46, 34), justify: Between),
+        "facts": (gap: 18, max_width: 480),
+        "go": (height: 96, width: 364, place: Start, justify: Center, align: Center, lift: (0, -4)),
+
+        "bloc-plate": (fill: "#f2c511", shape: Poly([(0, 0.18), (1, 0), (1, 1), (0, 1)]), color: "#17160f", pad: (78, 20, 0, 28)),
+        "bloc-info": (fill: "#f2c511", color: "#17160f"),
+        "bloc-title": (font: "dela", size: 60, line: 62),
+        "bloc-head": (font: "dela", size: 25, line: 34),
+        "bloc-text": (font: "archivo", size: 27, line: 34),
+        "bloc-go": (fill: "#17160f", hot_fill: "#efe6cc", color: "#f2c511", hot_color: "#17160f",
+            shape: Slant(18), font: "dela", size: 40, line: 52),
+
+        "union-plate": (fill: "#1b0d2e", shape: Arch(60), edge: (5, "#9dffe6"), color: "#ffeef2", pad: (52, 10, 0, 10)),
+        "union-info": (fill: "#1b0d2e", fade: "#3a1860", color: "#ffeef2"),
+        "union-title": (font: "limelight", size: 62, line: 64),
+        "union-head": (font: "limelight", size: 30, line: 38, color: "#9dffe6"),
+        "union-text": (font: "josefin", size: 25, line: 34),
+        "union-go": (fill: "#5a2a86", shape: Round(48), edge: (5, "#9dffe6"), color: "#ffeef2",
+            font: "limelight", size: 36, line: 48),
+
+        "guard-plate": (fill: "#12344a", color: "#f3ead2", pad: (52, 10, 0, 10)),
+        "guard-info": (fill: "#12344a", color: "#f3ead2"),
+        "guard-title": (font: "diplomata", size: 28, line: 50),
+        "guard-head": (font: "fell-caps", size: 32, line: 38, color: "#f0c266"),
+        "guard-text": (font: "fell", size: 27, line: 33),
+        "guard-go": (fill: "#d9a441", color: "#12344a", edge: (3, "#d9a441"), font: "fell-caps", size: 38, line: 48),
+        "rule": (fill: "#12344a00", ghost: true),
+        "middle": (text_align: Center),
+    },
+
+    screens: {
+        "main": (class: "body", children: [
+            (image: "wall", class: "whole", style: (fit: CoverLeft)),
+            (image: "poster_guard", class: "paste", act: "faction guard", style: (right: 26, top: 96, turn: 3.2)),
+            (image: "poster_union", class: "paste", act: "faction union", style: (right: 536, top: 58, turn: -3)),
+            (image: "poster_bloc", class: "paste", act: "faction bloc", style: (right: 286, top: 232, turn: 1.2)),
+            (style: (left: 66, top: "41.5%", gap: 6), children: [
+                (class: "item item-off", text: "Campaign", act: "campaign", off: "always", tip: "later"),
+                (class: "item item-main", text: "Skirmish", act: "faction bloc"),
+                (class: "item item-off", text: "Multiplayer", act: "multiplayer", off: "always", tip: "later"),
+                (class: "item item-off", text: "Settings", act: "settings", off: "always", tip: "later"),
+                (class: "item", text: "Quit", act: "quit"),
+            ]),
+        ]),
+        "factions": (class: "body", style: (run: Across, fill: "#17160f"), children: [
+            (class: "panel {bloc}", act: "faction bloc", children: [
+                (image: "poster_bloc", class: "poster {bloc_poster}"),
+                (when: "!bloc_open", class: "plate bloc-plate", children: [
+                    (class: "bloc-title", text: "Diesel\nBloc", style: (size: 54, line: 58)),
+                    (text: "Build more than they can break", style: (margin: (8, 0, 0, 2))),
+                ]),
+                (when: "bloc_open", class: "info bloc-info", children: [
+                    (style: (gap: 14), children: [
+                        (image: "emblem_bloc", style: (width: 112, height: 112)),
+                        (class: "bloc-title", text: "Diesel\nBloc"),
+                    ]),
+                    (class: "facts", children: [
+                    (children: [
+                        (class: "bloc-head", text: "Money"),
+                        (class: "bloc-text", text: "Trucks haul crude to refineries. Slow to start, then it snowballs."),
+                    ]),
+                    (children: [
+                        (class: "bloc-head", text: "Fights"),
+                        (class: "bloc-text", text: "One road, one column, everything on it."),
+                    ]),
+                    (children: [
+                        (class: "bloc-head", text: "Loses to"),
+                        (class: "bloc-text", text: "Anyone who hits early, or goes around."),
+                    ]),
+                    ]),
+                    (image: "tank", style: (width: 364, height: 220, fit: Whole)),
+                    (class: "go bloc-go", act: "start", children: [(text: "Clock in")]),
+                ]),
+            ]),
+            (class: "panel {union}", act: "faction union", children: [
+                (image: "poster_union", class: "poster {union_poster}"),
+                (when: "!union_open", class: "plate union-plate", children: [
+                    (class: "union-title middle", text: "Ether\nUnion", style: (size: 58, line: 62)),
+                    (class: "union-text middle", text: "Strike where they are not", style: (color: "#f0a6cb", margin: (12, 0, 0, 0))),
+                ]),
+                (when: "union_open", class: "info union-info", children: [
+                    (style: (gap: 14), children: [
+                        (image: "emblem_union", style: (width: 124, height: 124)),
+                        (class: "union-title", text: "Ether\nUnion"),
+                    ]),
+                    (class: "facts", children: [
+                    (children: [
+                        (class: "union-head", text: "Money"),
+                        (class: "union-text", text: "Pylons make the power and mark out where you can build."),
+                    ]),
+                    (children: [
+                        (class: "union-head", text: "Fights"),
+                        (class: "union-text", text: "Quick, thin and on your flank. Relays move whole squads."),
+                    ]),
+                    (children: [
+                        (class: "union-head", text: "Loses to"),
+                        (class: "union-text", text: "One broken pylon."),
+                    ]),
+                    ]),
+                    (image: "skimmer", style: (width: 364, height: 200, fit: Whole)),
+                    (class: "go union-go", act: "start", off: "always", tip: "unready", children: [(text: "Not ready yet")]),
+                ]),
+            ]),
+            (class: "panel {guard}", act: "faction guard", children: [
+                (image: "poster_guard", class: "poster {guard_poster}"),
+                (when: "!guard_open", class: "plate guard-plate", children: [
+                    (class: "rule", style: (left: 10, top: 10, right: 10, bottom: 10, edge: (3, "#d9a441"))),
+                    (class: "rule", style: (left: 18, top: 18, right: 18, bottom: 18, edge: (1.2, "#d9a441"))),
+                    (class: "guard-title middle", text: "Steam\nOld Guard", style: (size: 26, line: 52)),
+                    (class: "middle", text: "Outlast everybody", style: (font: "fell-italic", size: 30, line: 38, color: "#f0c266", margin: (26, 0, 0, 0))),
+                ]),
+                (when: "guard_open", class: "info guard-info", children: [
+                    (class: "rule", style: (left: 13, top: 13, right: 13, bottom: 13, edge: (3, "#d9a441"))),
+                    (class: "rule", style: (left: 21, top: 21, right: 21, bottom: 21, edge: (1.2, "#d9a441"))),
+                    (style: (gap: 10), children: [
+                        (image: "emblem_guard", style: (width: 124, height: 124)),
+                        (class: "guard-title", text: "Steam\nOld Guard"),
+                    ]),
+                    (class: "facts", children: [
+                    (children: [
+                        (class: "guard-head", text: "Money"),
+                        (class: "guard-text", text: "Salvage. Wrecks from either side are towed home and used again."),
+                    ]),
+                    (children: [
+                        (class: "guard-head", text: "Fights"),
+                        (class: "guard-text", text: "By refusing to leave. Survivors earn stripes and get better."),
+                    ]),
+                    (children: [
+                        (class: "guard-head", text: "Loses to"),
+                        (class: "guard-text", text: "One very large bang."),
+                    ]),
+                    ]),
+                    (style: (width: 364, height: 210, fill: "#f3ead2", pad: (4, 0, 0, 0)), children: [
+                        (image: "landship", style: (height: 206, fit: Whole)),
+                    ]),
+                    (class: "go guard-go", act: "start", off: "always", tip: "unready", children: [(text: "Not ready yet")]),
+                ]),
+            ]),
+            (act: "menu", text: "Back to menu", style: (left: 24, top: 22, fill: "#17160f", hot_fill: "#f2c511", hot_color: "#17160f",
+                pad: (10, 22, 11, 22))),
+        ]),
+    },
+
+    tips: {
+        "later": (class: "body note", children: [(text: "Not built yet. Skirmish is the game so far: one battle against the computer.")]),
+        "unready": (class: "body note", children: [(text: "Designed, but not in the game yet. For now everyone clocks in with the Bloc.")]),
+    },
+)

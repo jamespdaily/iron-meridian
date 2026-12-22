@@ -5,11 +5,12 @@
 //! `cargo test -p im-render -- --ignored`.
 
 use glam::camera::rh::{proj::directx, view};
-use glam::{Affine3A, Mat4, Quat, Vec3};
+use glam::{Affine3A, Mat4, Quat, Vec3, vec2};
 use im_render::{
-    DrawList, Light, Mark, ModelInstance, ModelMesh, ModelVertex, Particle, Renderer, SceneView, Target, UiFrame, egui,
-    mesh,
+    DrawList, EguiFrame, Light, Mark, ModelInstance, ModelMesh, ModelVertex, Particle, Renderer, SceneView, Target,
+    UiFrame, egui, mesh,
 };
+use im_ui::{Art, Brush, Canvas, Color};
 
 const W: u32 = 160;
 const H: u32 = 120;
@@ -178,11 +179,12 @@ fn draws_the_ui_over_the_scene_across_frames() {
     for _ in 0..4 {
         let mut out = ui_with_square(&ctx);
         let primitives = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-        let ui = UiFrame {
+        let egui = EguiFrame {
             primitives: &primitives,
             textures_delta: &mut out.textures_delta,
             pixels_per_point: out.pixels_per_point,
         };
+        let ui = UiFrame { canvas: &Canvas::default(), egui };
         r.render(&view, &mut DrawList::default(), Some(ui)).unwrap();
     }
     let pixels = r.read_pixels().unwrap();
@@ -301,5 +303,50 @@ fn looking_straight_down_the_sunlight_leaves_no_black_pixels() {
         let black = pixels.chunks(4).filter(|p| p[..3] == [0; 3]).count();
         assert_eq!(black, 0, "from {sunward}");
     }
+    assert_eq!(r.validation_errors(), 0);
+}
+
+/// What `canvas` looks like over an empty scene.
+fn drawn(r: &mut Renderer, canvas: &Canvas) -> Vec<u8> {
+    let view = camera_looking_at(Vec3::new(16.0, 0.0, 16.0), Vec3::new(16.0, 14.0, 30.0));
+    let egui = EguiFrame { primitives: &[], textures_delta: &mut Default::default(), pixels_per_point: 1.0 };
+    r.render(&view, &mut DrawList::default(), Some(UiFrame { canvas, egui })).unwrap();
+    r.read_pixels().unwrap()
+}
+
+#[test]
+#[ignore = "needs a Vulkan device; CI runs it on lavapipe"]
+fn draws_the_games_ui_in_its_own_colours_and_clips_it() {
+    let mut r = renderer();
+    let art = Art::load(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/ui").as_ref()).unwrap();
+    r.load_ui(&art).unwrap();
+    let mut canvas = Canvas::default();
+    canvas.begin(vec2(W as f32, H as f32));
+    let rect = |l: f32, t: f32, r: f32, b: f32| [vec2(l, t), vec2(r, t), vec2(r, b), vec2(l, b)];
+    let (yellow, black) = (Color::hex(0xf2c511), Color::hex(0x000000));
+    canvas.fill(&rect(0.0, 0.0, 160.0, 120.0), black);
+    canvas.fill(&rect(10.0, 10.0, 50.0, 50.0), yellow);
+    canvas.clip(vec2(60.0, 10.0), vec2(80.0, 30.0));
+    canvas.fill(&rect(60.0, 10.0, 100.0, 50.0), yellow);
+    canvas.unclip();
+    let slot = art.picture("poster_bloc").unwrap();
+    canvas.fill(&rect(110.0, 10.0, 150.0, 66.0), Brush::Picture(slot, vec2(110.0, 10.0), vec2(150.0, 66.0)));
+    canvas.text(&art, "archivo", 60.0, 60.0, vec2(10.0, 55.0), "I", yellow);
+    let pixels = drawn(&mut r, &canvas);
+    let near = |x, y, want: [u8; 3]| {
+        let got = pixel(&pixels, x, y);
+        assert!((0..3).all(|c| got[c].abs_diff(want[c]) <= 1), "at {x},{y}: {got:?}, not {want:?}");
+    };
+    near(30, 30, [0xf2, 0xc5, 0x11]);
+    near(5, 30, [0, 0, 0]);
+    near(70, 20, [0xf2, 0xc5, 0x11]);
+    near(90, 20, [0, 0, 0]);
+    near(70, 40, [0, 0, 0]);
+    let row = |y: u32, from: u32, to: u32| (from..to).map(move |x| (x, y));
+    let lit = |at: (u32, u32)| pixel(&pixels, at.0, at.1)[0] > 120;
+    let poster = (10..66).flat_map(|y| row(y, 110, 150)).filter(|p| lit(*p)).count();
+    assert!(poster > 200, "the poster shows: {poster} bright pixels");
+    let stem = row(85, 8, 40).filter(|p| lit(*p)).count();
+    assert!((4..14).contains(&stem), "an I is one stem across: {stem} bright pixels");
     assert_eq!(r.validation_errors(), 0);
 }
