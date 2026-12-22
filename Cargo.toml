@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/ecs", "crates/sim", "crates/render", "crates/audio", "crates/game"]
+members = ["crates/core", "crates/ecs", "crates/sim", "crates/render", "crates/audio", "crates/ui", "crates/game"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +14,7 @@ im-ecs = { path = "crates/ecs" }
 im-sim = { path = "crates/sim" }
 im-render = { path = "crates/render" }
 im-audio = { path = "crates/audio" }
+im-ui = { path = "crates/ui" }
 anyhow = "1"
 ash = "0.38"
 ash-window = "0.13"
@@ -26,11 +27,16 @@ glam = { version = "0.34", features = ["bytemuck"] }
 gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
 # No file formats: every sound is made in code.
 kira = { version = "0.12", default-features = false, features = ["cpal"] }
+image-webp = "0.2"
 log = "0.4"
 env_logger = "0.11"
 naga = { version = "31", features = ["wgsl-in", "spv-out"] }
 png = "0.18"
 profiling = "1"
+ron = "0.12"
+serde = { version = "1", features = ["derive"] }
+taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox"] }
+ttf-parser = "0.25"
 # The version profiling 1.0 uses for its Tracy backend.
 tracy-client = "0.18"
 raw-window-handle = "0.6"

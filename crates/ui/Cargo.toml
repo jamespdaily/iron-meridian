@@ -1,0 +1,21 @@
+[package]
+name = "im-ui"
+description = "The game's own UI: screens from data files, laid out, animated and turned into triangles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+image-webp.workspace = true
+log.workspace = true
+ron.workspace = true
+serde.workspace = true
+taffy.workspace = true
+ttf-parser.workspace = true
+
+[lints]
+workspace = true

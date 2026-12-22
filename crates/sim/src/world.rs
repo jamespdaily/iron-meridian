@@ -7,8 +7,8 @@ mod territory;
 pub use construction::{BUILD_RADIUS, FIELD_REBUILDS_PER_TICK, Refusal};
 pub use economy::faces_east;
 pub use economy::{
-    Building, BuildingKind, CARGO, DEPOSIT_CRUDE, Deposit, Harvester, Job, LOAD_TICKS, QUEUE_LIMIT, REACH, START_FUEL,
-    START_TRUCKS, UnitKind, UnitStats,
+    Building, BuildingKind, CARGO, DEPOSIT_CRUDE, Deposit, Harvester, Job, LOAD_TICKS, QUEUE_LIMIT, Queued, REACH,
+    START_FUEL, START_TRUCKS, UnitKind, UnitStats,
 };
 pub use territory::{
     BASE_SUPPLY, CAPTURE_RADIUS, CAPTURE_TICKS, COMMAND_INTERVAL, CapturePoint, START_COMMAND, SUPPLY_PER_POINT,
@@ -925,9 +925,11 @@ impl World {
                 h.write_fvec2(b.rally);
                 h.write_u32(b.rally_field);
                 h.write_u32(b.queue.len() as u32);
-                for k in &b.queue {
-                    h.write_u8(*k as u8);
+                for q in &b.queue {
+                    h.write_u32(q.number);
+                    h.write_u8(q.kind as u8);
                 }
+                h.write_u32(b.next_number);
                 h.write_u32(b.progress);
                 h.write_u32(b.crude as u32);
                 h.write_u32(b.refine_timer);
@@ -976,7 +978,7 @@ impl World {
                     cargo: self.harvesters.get(e).map_or(0, |h| h.cargo),
                 });
             } else if let Some(b) = self.buildings.get(e) {
-                let head = b.queue.first().map_or(1, |k| k.stats().build_ticks);
+                let head = b.queue.first().map_or(1, |q| q.kind.stats().build_ticks);
                 out.buildings.push(BuildingView {
                     entity: e,
                     kind: b.kind,
@@ -1073,7 +1075,7 @@ pub struct BuildingView {
     pub centre: [f32; 3],
     /// Footprint side, metres.
     pub size: f32,
-    pub queue: Vec<UnitKind>,
+    pub queue: Vec<Queued>,
     /// How far along the first unit in the queue is, 0 to 1.
     pub progress: f32,
     /// How far along the building's own construction is; 1 once it works.

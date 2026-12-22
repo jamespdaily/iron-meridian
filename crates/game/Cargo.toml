@@ -24,6 +24,7 @@ im-core.workspace = true
 im-ecs.workspace = true
 im-render.workspace = true
 im-sim.workspace = true
+im-ui.workspace = true
 log.workspace = true
 png.workspace = true
 profiling.workspace = true

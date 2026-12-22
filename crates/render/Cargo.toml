@@ -15,6 +15,7 @@ egui.workspace = true
 egui-ash-renderer.workspace = true
 glam.workspace = true
 gpu-allocator.workspace = true
+im-ui.workspace = true
 log.workspace = true
 profiling.workspace = true
 raw-window-handle.workspace = true

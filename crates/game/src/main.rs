@@ -2,18 +2,21 @@
 //!
 //! Usage:
 //!   iron-meridian [--seed N] [--units N] [--battle] [--no-ai] [--no-vsync] [--size WxH] [--debug-ui]
-//!                 [--volume 0-100]
+//!                 [--volume 0-100] [--screen NAME]
 //!   iron-meridian --screenshot out.png [--ticks N] [--battle] [--debug-ui] [--seed N] [--units N] [--size WxH]
-//!                 [--camera X,Z,DISTANCE,YAW]
-//!   iron-meridian --film out.mp4 [--seconds S] [--camera-to X,Z,DISTANCE,YAW] [--ticks N] [--battle] [--seed N] [--units N] [--camera X,Z,DISTANCE,YAW]
+//!                 [--camera X,Z,DISTANCE,YAW] [--screen NAME] [--pointer X,Y]
+//!   iron-meridian --film out.mp4 [--seconds S] [--camera-to X,Z,DISTANCE,YAW] [--ticks N] [--battle] [--seed N]
+//!                 [--units N] [--camera X,Z,DISTANCE,YAW] [--screen NAME] [--pointer X,Y]
 //!
 //! Controls: WASD / arrows / screen edges pan, Q/E or middle-drag rotate,
 //! mouse wheel zooms, left-click or drag selects (Shift adds), right-click
 //! moves the selection or attacks the enemy under the cursor, F then
 //! left-click attack-moves, X stops, Ctrl+0–9 sets a control group and 0–9
-//! recalls it (twice to centre on it), F1 toggles the debug panel, Esc quits.
-//! Click a building to select it: R and T queue units there, Backspace
-//! cancels the last one, and right-click sets where new units gather.
+//! recalls it (twice to centre on it), Space looks at the last warning, F1
+//! toggles the debug panel. Click a building to select it: the letters on its
+//! cards order what they show, Backspace cancels the last unit, and right-click
+//! sets where new units gather. On the small map, left-click looks there and
+//! right-click sends the selection. Esc gives up a half-given order, or pauses.
 //!
 //! A match gives each side a base, three trucks and a few riflemen; `--units`
 //! sets the riflemen. `--battle` instead starts the Phase 2 test scene: two
@@ -24,11 +27,16 @@
 //! `--camera` frames it by hand: a ground point in metres, how far back to
 //! stand, and the turn in degrees. `--film` plays the same scene for `--ticks`
 //! and then films what follows, with its sound in a .wav beside it, while the
-//! camera moves to `--camera-to`. It needs ffmpeg.
+//! camera moves to `--camera-to`. It needs ffmpeg. `--screen` names what is in
+//! front of the world: menu, bloc, union or guard (choosing a side), battle,
+//! pause or over. A film shows none unless asked.
 //!
 //! Build with `--features profile` to stream timings to the Tracy profiler.
 
 mod app;
+mod capture;
+mod front;
+mod play;
 
 use anyhow::{Context, Result, bail};
 use im_core::Fixed;
@@ -50,6 +58,10 @@ pub struct Options {
     pub ticks: u64,
     /// Where a screenshot looks from, instead of its usual framing.
     pub camera: Option<Framing>,
+    /// The screen to start on, or to photograph.
+    pub screen: Option<String>,
+    /// Where the pointer rests in a screenshot, in pixels.
+    pub pointer: Option<glam::Vec2>,
     /// Start with the debug panel open.
     pub debug_ui: bool,
     /// Whether the computer plays the other army.
@@ -83,6 +95,8 @@ fn parse_args() -> Result<Options> {
         volume: 0.8,
         ticks: 100,
         camera: None,
+        screen: None,
+        pointer: None,
         debug_ui: false,
         ai: true,
     };
@@ -103,6 +117,12 @@ fn parse_args() -> Result<Options> {
             "--camera-to" => o.camera_to = Some(parse_framing(&value()?)?),
             "--volume" => o.volume = value()?.parse::<f32>()?.clamp(0.0, 100.0) / 100.0,
             "--camera" => o.camera = Some(parse_framing(&value()?)?),
+            "--screen" => o.screen = Some(value()?),
+            "--pointer" => {
+                let v = value()?;
+                let (x, y) = v.split_once(',').with_context(|| format!("--pointer wants X,Y, got {v}"))?;
+                o.pointer = Some(glam::Vec2::new(x.parse()?, y.parse()?));
+            }
             "--ticks" => o.ticks = value()?.parse()?,
             "--size" => {
                 let v = value()?;
@@ -138,9 +158,9 @@ fn main() -> Result<()> {
     profiling::register_thread!("main");
     let options = parse_args()?;
     if let Some(path) = &options.screenshot {
-        app::screenshot(&options, path)
+        capture::screenshot(&options, path)
     } else if let Some(path) = &options.film {
-        app::film(&options, path)
+        capture::film(&options, path)
     } else {
         app::run(options)
     }

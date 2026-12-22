@@ -20,10 +20,11 @@ mod shadow;
 mod swapchain;
 mod targets;
 mod timing;
+mod ui;
 
 pub use effects::{Light, Mark, Particle};
 pub use mesh::{DrawList, MeshData, ModelInstance, ModelMesh, ModelVertex, Vertex};
-pub use renderer::{Renderer, SceneView, Target, UiFrame};
+pub use renderer::{EguiFrame, Renderer, SceneView, Target, UiFrame};
 pub use timing::PassTime;
 
 /// The egui version the renderer draws, re-exported so the client uses the same one.

@@ -40,7 +40,7 @@ impl Targets {
     pub fn new(device: &ash::Device, allocator: &mut Allocator, extent: vk::Extent2D) -> Result<Targets> {
         use vk::ImageUsageFlags as U;
         let mut image = |name, format, extent, usage, samples| {
-            Image::new(device, allocator, &ImageInfo { name, format, extent, usage, samples })
+            Image::new(device, allocator, &ImageInfo { name, format, extent, usage, samples, levels: 1 })
         };
         let one = vk::SampleCountFlags::TYPE_1;
         let (depth, color) = (U::DEPTH_STENCIL_ATTACHMENT, U::COLOR_ATTACHMENT);

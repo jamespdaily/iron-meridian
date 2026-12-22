@@ -17,13 +17,13 @@ mod terrain;
 mod world;
 
 pub use command::{Command, CommandSchedule, Order, PlayerId};
-pub use terrain::Terrain;
+pub use terrain::{TERRACE_STEP, Terrain};
 pub use world::{
     ACQUIRE_RANGE, BASE_SUPPLY, BUILD_RADIUS, Building, BuildingKind, BuildingView, CAPTURE_RADIUS, CAPTURE_TICKS,
     CARGO, COMMAND_INTERVAL, COOLDOWN, CapturePoint, DAMAGE, DEPOSIT_CRUDE, Deposit, DepositView,
-    FIELD_REBUILDS_PER_TICK, Harvester, Job, LOAD_TICKS, MAX_HEALTH, Mover, PLAYERS, PointView, QUEUE_LIMIT, REACH,
-    Refusal, START_COMMAND, START_FUEL, START_TRUCKS, SUPPLY_PER_POINT, Shot, ShotView, SimConfig, Snapshot, Soldier,
-    Stance, UnitKind, UnitStats, UnitView, WEAPON_RANGE, World, faces_east,
+    FIELD_REBUILDS_PER_TICK, Harvester, Job, LOAD_TICKS, MAX_HEALTH, Mover, PLAYERS, PointView, QUEUE_LIMIT, Queued,
+    REACH, Refusal, START_COMMAND, START_FUEL, START_TRUCKS, SUPPLY_PER_POINT, Shot, ShotView, SimConfig, Snapshot,
+    Soldier, Stance, UnitKind, UnitStats, UnitView, WEAPON_RANGE, World, faces_east,
 };
 
 use im_core::Fixed;

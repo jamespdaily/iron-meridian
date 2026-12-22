@@ -80,16 +80,18 @@ pub struct ImageInfo<'a> {
     pub extent: vk::Extent2D,
     pub usage: vk::ImageUsageFlags,
     pub samples: vk::SampleCountFlags,
+    /// How many sizes it is kept in, each half the one before.
+    pub levels: u32,
 }
 
 impl Image {
     pub fn new(device: &ash::Device, allocator: &mut Allocator, image: &ImageInfo) -> Result<Image> {
-        let &ImageInfo { name, format, extent, usage, samples } = image;
+        let &ImageInfo { name, format, extent, usage, samples, levels } = image;
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
             .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
-            .mip_levels(1)
+            .mip_levels(levels)
             .array_layers(1)
             .samples(samples)
             .tiling(vk::ImageTiling::OPTIMAL)
@@ -147,7 +149,7 @@ pub fn subresource(aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange {
         aspect_mask: aspect,
         base_mip_level: 0,
-        level_count: 1,
+        level_count: vk::REMAINING_MIP_LEVELS,
         base_array_layer: 0,
         layer_count: 1,
     }

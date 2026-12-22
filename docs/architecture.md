@@ -123,14 +123,16 @@ Vulkan 1.3 with dynamic rendering, synchronization2, descriptor indexing (bindle
 
 ## 8. Game UI
 
-Our own **retained-mode** UI (`crates/ui`):
-- Widget tree → `taffy` layout → batched GPU draw lists (quads, MSDF text, nine-slice frames, shader-driven effects).
-- **Animation is built in:** every widget property can be driven by springs or eased tweens.
-- **Screens are defined in data files** in `data/ui/` that hot-reload, with style sheets for each faction skin.
-- **Data binding:** the UI reads simulation snapshots through view-model structs. UI actions produce `Command`s like any other input.
-- **Nested tooltips** are a core widget, not an afterthought.
-- **Backdrop effects:** UI shaders can sample the scene behind them, for blur, frosted glass and heat haze.
-- **Performance budget:** under 0.5 ms of CPU time per frame for the in-match HUD.
+Our own **retained-mode** UI (`crates/ui`), as built in 4e:
+- Data files → `taffy` flexbox layout → triangles, in one draw per clipping rectangle. Letters are signed distance fields made from the fonts at start, so any size and tilt stays sharp.
+- **Animation is built in:** things slide, lift and arrive on springs, set in the data file. A click counts at once, whatever is still moving.
+- **Screens are defined in data files** in `data/ui/` that hot-reload, one sheet a faction. A broken edit is reported and the old sheet stays up.
+- **Data binding:** a view is a set of names and values worked out from the simulation snapshot, and a sheet shows them. Clicks come back as named actions, which become `Command`s like any other input.
+- **Nested tooltips** are built in: any part of a tooltip can have its own.
+- **Painters** draw what data can't describe (the small map, the belt and press), as shapes on the same canvas.
+- **Performance budget:** under 0.5 ms of CPU time per frame for the in-match HUD. Measured at 0.3–0.4 ms in 4e, on a cloud machine.
+
+Not there: text shaping, kerning and languages that need them, and effects that sample the scene behind the UI (blur, frosted glass). The Union's screen may want the last.
 
 ## 9. Assets and the cooker
 
@@ -187,7 +189,7 @@ Phase 2 lands in three slices, each its own pull request:
 
 Phase 3 lands in three slices, each its own pull request: **economy and production (3a)**, **construction (3b)**, and **capture points, Command Points, supply from territory, a skirmish AI that builds, and destroying the HQ to win (3c)**. It builds the whole loop for the Diesel Bloc; the other factions' economies come in Phase 5.
 
-**3a, economy and production.** Units have a kind (rifleman, tank, truck) with a stats table in code until units come from data files. Buildings and deposits are entities without a position or mover, so they are never units: selection, separation and targeting skip them, and buildings can't be attacked until 3c. A building blocks its footprint in the nav grid when the map is made. Each building keeps a flow field to its dock and one to its rally point, and each deposit one to itself; these are built once and pinned, so trucks running back and forth never rebuild a path. A truck loops on its own: to the deposit it last used while it lasts (else the nearest it can reach), load for three seconds, then to the building that would finish refining the load soonest (the drive plus the crude already waiting there), unload, repeat. A player's move or stop takes a truck off the loop until it stops; then it goes back to work from where it stands. Refining is the bottleneck by design: one crude becomes one fuel, every half second at the HQ and every quarter second at a refinery. Production is paid for when queued and refunded when cancelled; a finished unit waits at full progress while its owner is at the supply cap, then attack-moves to the rally point. The AI keeps five trucks and two units queued at the factory, about three riflemen per tank, and pushes once eight fighters are idle. The match HUD (fuel, supply, the production panel) is drawn with egui as a placeholder until `crates/ui` exists. A golden hash of a three-minute AI-versus-AI economy guards determinism across platforms.
+**3a, economy and production.** Units have a kind (rifleman, tank, truck) with a stats table in code until units come from data files. Buildings and deposits are entities without a position or mover, so they are never units: selection, separation and targeting skip them, and buildings can't be attacked until 3c. A building blocks its footprint in the nav grid when the map is made. Each building keeps a flow field to its dock and one to its rally point, and each deposit one to itself; these are built once and pinned, so trucks running back and forth never rebuild a path. A truck loops on its own: to the deposit it last used while it lasts (else the nearest it can reach), load for three seconds, then to the building that would finish refining the load soonest (the drive plus the crude already waiting there), unload, repeat. A player's move or stop takes a truck off the loop until it stops; then it goes back to work from where it stands. Refining is the bottleneck by design: one crude becomes one fuel, every half second at the HQ and every quarter second at a refinery. Production is paid for when queued and refunded when cancelled; a finished unit waits at full progress while its owner is at the supply cap, then attack-moves to the rally point. The AI keeps five trucks and two units queued at the factory, about three riflemen per tank, and pushes once eight fighters are idle. A golden hash of a three-minute AI-versus-AI economy guards determinism across platforms.
 
 **3b, construction.** A `Build` order takes the fuel and blocks the footprint at once; the site then finishes on its own (a refinery in 20 seconds, a factory in 25) and does nothing until it has. A site needs level, unblocked ground inside the map, one of its owner's buildings within 32 metres, and two metres clear of units, doors, rally points and deposits. `World::can_place` is that whole rule: the order, the AI and the placement ghost all ask it, so the ghost can't promise a spot the simulation refuses. The map can now change during a match, so every flow field may run through a new building. Fields are marked stale and rebuilt one a tick (about 6 ms each on the largest map), together with the new building's own two; until a unit's field catches up, a second or so, it slides along the wall but never enters it. The AI builds a second refinery once it has eight fighters and a second factory at fourteen, and holds back units while it saves.
 
@@ -237,6 +239,16 @@ Two passes join the list in 4a: ground marks first, only when there are new ones
 - **Nothing overloads:** a compressor ducks the battlefield under its loudest moments and the output bends towards full scale instead of clipping.
 
 `--film out.mp4` renders a scripted scene with its sound, using ffmpeg. Music and unit voices are not in yet.
+
+**4e, game UI.** The design was settled on boards first, then built: a main menu, a choice of side, the Diesel Bloc's battle screen, pause and the end of a match. The faction identities it follows are in the game design document. How the UI works is in section 8.
+
+- **One look a faction.** `bloc.ron` is a factory poster: flat ink, halftone, crooked cards. The menu gives all three sides their own print, and the Union and the Old Guard say they are not ready.
+- **The line.** What a building makes is a row of crates on a belt. Each queued unit has a number in the simulation, so clicking a crate cancels that one and not whatever has taken its place by the time the order arrives.
+- **Marks over the world** (health, capture rings, rally points, the selection box) are drawn on the same canvas. Red means enemy or danger and nothing else.
+- **The client** is split by what it answers for: `play.rs` is the match and its orders, `front.rs` the screens, `capture.rs` screenshots and films, `app.rs` the window and input. egui draws only the debug panel.
+- **Art** in `data/ui/art` is finished pictures: the unit cards are renders of the game's models put through a halftone. There is no tool for that in the repository, so changing a model means making its card again by hand.
+
+While a menu is up the world behind it is still drawn, though nothing shows. There is no settings screen yet.
 
 ## 16. Open technical questions
 

@@ -28,8 +28,8 @@ pub enum Order {
     AttackMove { units: Vec<Entity>, target: FVec2 },
     /// Queue a unit at a building, paying for it now.
     Produce { building: Entity, kind: UnitKind },
-    /// Take the last unit off a building's queue, refunding it.
-    CancelProduction { building: Entity },
+    /// Take the unit with this number off a building's queue, or the last one, refunding it.
+    CancelProduction { building: Entity, number: Option<u32> },
     /// Pay for a building and start it at `at`. Construction needs no
     /// worker: the site finishes by itself after the building's build time.
     Build { kind: BuildingKind, at: FVec2 },

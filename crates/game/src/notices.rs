@@ -1,13 +1,32 @@
-//! What the player is told by ear: something finished, or a base under attack.
+//! What the player is told: something finished, by ear, or a base under attack, by ear and on screen.
 
+use glam::Vec2;
 use im_audio::Tone;
-use im_sim::{PlayerId, Snapshot, TICK_RATE, UnitKind};
+use im_sim::{BuildingKind, PlayerId, Snapshot, TICK_RATE, UnitKind};
 
 /// Ticks between one alarm and the next.
 const ALARM_REST: u64 = 20 * TICK_RATE as u64;
 
+/// Ticks a warning stays up after the last hit.
+const WARNING_TICKS: u64 = 8 * TICK_RATE as u64;
+
+/// Something of the player's is being hit where they may not see it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Warning {
+    pub text: String,
+    /// Where on the map, (x, z).
+    pub at: Vec2,
+    until: u64,
+}
+
+/// What a building is called when there is no time to lose.
+fn short(kind: BuildingKind) -> &'static str {
+    if kind == BuildingKind::Hq { "HQ" } else { kind.name() }
+}
+
 #[derive(Default)]
 pub struct Notices {
+    pub warning: Option<Warning>,
     /// The tick the alarm may next sound.
     alarm_from: u64,
 }
@@ -25,14 +44,26 @@ impl Notices {
             out.push(Tone::Ready);
         }
         // Soldiers under fire speak for themselves; a base or a truck may be out of sight.
-        let lost = own.any(|b| old(b.entity).is_some_and(|o| b.health < o.health))
-            || cur.units.iter().filter(|u| u.owner == player && u.kind == UnitKind::Truck).any(|u| {
+        let hit = own.find(|b| old(b.entity).is_some_and(|o| b.health < o.health)).map(|b| (short(b.kind), b.centre));
+        let hit = hit.or_else(|| {
+            let mut trucks = cur.units.iter().filter(|u| u.owner == player && u.kind == UnitKind::Truck);
+            let hurt = trucks.find(|u| {
                 let old = prev.units.binary_search_by_key(&u.entity.index(), |o| o.entity.index());
                 old.is_ok_and(|i| prev.units[i].entity == u.entity && u.health < prev.units[i].health)
             });
-        if lost && cur.tick >= self.alarm_from {
-            self.alarm_from = cur.tick + ALARM_REST;
-            out.push(Tone::UnderAttack);
+            hurt.map(|u| (u.kind.name(), u.position))
+        });
+        if self.warning.as_ref().is_some_and(|w| w.until <= cur.tick) {
+            self.warning = None;
+        }
+        if let Some((name, at)) = hit {
+            // One warning at a time, or two buildings under fire would flicker between them.
+            let new = || Warning { text: format!("{name} under attack"), at: Vec2::new(at[0], at[2]), until: 0 };
+            self.warning.get_or_insert_with(new).until = cur.tick + WARNING_TICKS;
+            if cur.tick >= self.alarm_from {
+                self.alarm_from = cur.tick + ALARM_REST;
+                out.push(Tone::UnderAttack);
+            }
         }
         out
     }
@@ -70,6 +101,10 @@ mod tests {
         assert_eq!(hurt(&mut n, 6, 0), [Tone::UnderAttack]);
         assert_eq!(hurt(&mut n, 7, 0), []);
         assert_eq!(hurt(&mut n, 6 + ALARM_REST, 0), [Tone::UnderAttack]);
+        assert_eq!(n.warning.as_ref().map(|w| w.text.as_str()), Some("Truck under attack"));
+        let quiet = at(7 + ALARM_REST + WARNING_TICKS, &[truck(1, 0, 0.8)]);
+        n.of(&quiet, &quiet, 0);
+        assert_eq!(n.warning, None);
     }
 
     #[test]
