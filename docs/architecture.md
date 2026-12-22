@@ -173,7 +173,17 @@ Phase 1 landed in two parts: first items 1–5 without the render graph, then th
 
 **Done when:** you can fly over 3D terrain with 1,000 interpolated cubes at 144+ fps, with the simulation provably deterministic.
 
-## 13. Open technical questions
+## 13. Phase 2: units that fight
+
+Phase 2 lands in three slices, each its own pull request:
+
+1. **Armies and selection (2a).** Two players each start with an army on opposite sides of the map. Every command carries the issuing player, and the simulation ignores orders for units that player does not own, so a peer cannot move someone else's army. Orders are `MoveTo` (grid formation) and `Stop`. Selection, box select and control groups are client-side only: they never enter the simulation, only the orders they produce.
+2. **Movement (2b).** Steep slopes become impassable, flow-field pathfinding routes groups around them, and steering keeps units apart.
+3. **Combat (2c).** Health, weapons, auto-targeting, attack and attack-move, death, and a simple AI that pushes the enemy army.
+
+**Done when:** you can select your army, send it across the map around obstacles, and win or lose a fight against the AI.
+
+## 14. Open technical questions
 
 - Visibility buffer or thin G-buffer (decided by prototyping in Phase 1–2).
 - Shader language once mesh shaders and ray tracing arrive: Slang or HLSL (Slang preferred).

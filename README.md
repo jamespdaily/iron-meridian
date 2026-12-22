@@ -27,8 +27,11 @@ cargo run --release -- --help
 | WASD / arrows / screen edges | Pan |
 | Q / E, or middle-drag | Rotate |
 | Mouse wheel | Zoom |
-| Right-click | Send every unit to that spot (formation) |
-| Space | Set every unit wandering again |
+| Left-click / left-drag | Select your units (olive); Shift adds to the selection |
+| Right-click | Move the selection to that spot, in formation |
+| X | Stop the selection |
+| Ctrl+0–9 | Make the selection a control group |
+| 0–9 | Recall a control group; press twice to centre the camera on it |
 | F1 | Debug panel: frame-time graph, pause / step / speed, state hash, camera, GPU |
 | Esc | Quit |
 

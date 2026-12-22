@@ -15,6 +15,7 @@ pub struct DebugInfo<'a> {
     pub tick_ms: f32,
     pub tick: u64,
     pub units: usize,
+    pub selected: usize,
     pub state_hash: u64,
     pub gpu: &'a str,
     /// `None` when validation is off.
@@ -63,7 +64,7 @@ impl DebugPanel {
                     frame_time_graph(ui, info.frame_times);
                 });
                 egui::CollapsingHeader::new("Simulation").default_open(true).show(ui, |ui| {
-                    ui.monospace(format!("tick {}   units {}", info.tick, info.units));
+                    ui.monospace(format!("tick {}   units {}   selected {}", info.tick, info.units, info.selected));
                     ui.monospace(format!("state hash {:016x}", info.state_hash));
                     ui.horizontal(|ui| {
                         if ui.button(if clock.paused { "Resume" } else { "Pause" }).clicked() {
@@ -147,6 +148,7 @@ mod tests {
             tick_ms: 0.3,
             tick: 10,
             units: 1000,
+            selected: 0,
             state_hash: 0xdead_beef,
             gpu: "test GPU",
             validation_errors: Some(0),

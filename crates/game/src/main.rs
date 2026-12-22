@@ -5,8 +5,10 @@
 //!   iron-meridian --screenshot out.png [--ticks N] [--debug-ui] [--seed N] [--units N] [--size WxH]
 //!
 //! Controls: WASD / arrows / screen edges pan, Q/E or middle-drag rotate,
-//! mouse wheel zooms, right-click sends every unit to that spot, Space sets
-//! them wandering again, F1 toggles the debug panel, Esc quits.
+//! mouse wheel zooms, left-click or drag selects (Shift adds), right-click
+//! moves the selection, X stops it, Ctrl+0–9 sets a control group and 0–9
+//! recalls it (twice to centre on it), F1 toggles the debug panel, Esc quits.
+//! `--units` is the size of each army.
 //!
 //! Build with `--features profile` to stream timings to the Tracy profiler.
 
@@ -41,7 +43,7 @@ fn parse_args() -> Result<Options> {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "--seed" => o.sim.seed = value()?.parse()?,
-            "--units" => o.sim.unit_count = value()?.parse()?,
+            "--units" => o.sim.units_per_player = value()?.parse()?,
             "--no-vsync" => o.vsync = false,
             "--debug-ui" => o.debug_ui = true,
             "--screenshot" => o.screenshot = Some(value()?.into()),

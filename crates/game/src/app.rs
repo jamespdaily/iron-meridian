@@ -3,12 +3,14 @@
 use crate::Options;
 use anyhow::{Context, Result};
 use glam::{Vec2, Vec3};
+use im_ecs::Entity;
 use im_game::camera::RtsCamera;
 use im_game::clock::SimClock;
 use im_game::debug_ui::{DebugAction, DebugInfo, DebugPanel, HISTORY};
 use im_game::scene::{TerrainView, interpolate};
+use im_game::selection::{self, Selection};
 use im_render::{Renderer, SceneView, Target, UiFrame, UnitInstance, egui};
-use im_sim::{Command, CommandSchedule, INPUT_DELAY_TICKS, Snapshot, World};
+use im_sim::{Command, CommandSchedule, INPUT_DELAY_TICKS, Order, PlayerId, Snapshot, World};
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -16,7 +18,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Window, WindowId};
 
@@ -24,6 +26,14 @@ const SUN: Vec3 = Vec3::new(0.7, 0.42, 0.45);
 const FOG_DENSITY: f32 = 0.0016;
 const EDGE_SCROLL_PIXELS: f64 = 6.0;
 const ROTATE_RATE: f32 = 1.8;
+/// The player at this keyboard. Fixed until there is a lobby.
+const LOCAL_PLAYER: PlayerId = 0;
+/// A left-button press that moves less than this many pixels is a click, not a box.
+const DRAG_THRESHOLD: f32 = 5.0;
+/// How far from a unit's centre, in pixels, a click still picks it.
+const PICK_RADIUS: f32 = 14.0;
+/// Pressing a group key twice within this long centres the camera on the group.
+const DOUBLE_TAP: Duration = Duration::from_millis(350);
 
 /// Everything about the running game that does not depend on the window.
 struct Game {
@@ -35,6 +45,11 @@ struct Game {
     prev: Snapshot,
     cur: Snapshot,
     instances: Vec<UnitInstance>,
+    selection: Selection,
+    /// Where a left-button drag started and where the cursor is now, in pixels.
+    drag: Option<(Vec2, Vec2)>,
+    /// The last control group recalled and when, to spot a double tap.
+    last_recall: Option<(usize, Instant)>,
     panel: DebugPanel,
     /// Milliseconds per frame, most recent last.
     frame_times: VecDeque<f32>,
@@ -58,6 +73,9 @@ impl Game {
             prev: cur.clone(),
             cur,
             instances: Vec::new(),
+            selection: Selection::default(),
+            drag: None,
+            last_recall: None,
             panel: DebugPanel::new(options.debug_ui),
             frame_times: VecDeque::with_capacity(HISTORY),
             tick_ms: 0.0,
@@ -67,8 +85,19 @@ impl Game {
         game
     }
 
+    /// Over the local army, facing the map centre (and so the enemy).
     fn reset_camera(&mut self) {
-        self.camera = RtsCamera::new((Vec2::ZERO, Vec2::splat(self.terrain.size())));
+        let size = self.terrain.size();
+        self.camera = RtsCamera::new((Vec2::ZERO, Vec2::splat(size)));
+        let own = self.cur.units.iter().filter(|u| u.owner == LOCAL_PLAYER);
+        let (sum, n) = own.fold((Vec2::ZERO, 0.0), |(s, n), u| (s + Vec2::new(u.position[0], u.position[2]), n + 1.0));
+        if n > 0.0 {
+            let home = sum / n;
+            let to_centre = Vec2::splat(size / 2.0) - home;
+            // forward() is (-sin yaw, -cos yaw).
+            self.camera.yaw = (-to_centre.x).atan2(-to_centre.y);
+            self.camera.look_at(home + to_centre.normalize_or_zero() * 40.0);
+        }
     }
 
     fn step(&mut self) {
@@ -77,16 +106,77 @@ impl Game {
         self.world.step(&due);
         std::mem::swap(&mut self.prev, &mut self.cur);
         self.world.snapshot(&mut self.cur);
+        if !self.selection.is_empty() {
+            let world = &self.world;
+            self.selection.retain(|e| world.owner(e).is_some());
+        }
     }
 
-    fn issue(&mut self, command: Command) {
+    fn issue(&mut self, order: Order) {
+        let command = Command { player: LOCAL_PLAYER, order };
         self.schedule.schedule(self.world.tick() + INPUT_DELAY_TICKS, command);
+    }
+
+    /// The local player's units where they were last drawn, in pixels on a
+    /// `size` screen. Instances follow the snapshot's unit order.
+    fn own_units_on_screen(&self, size: Vec2) -> Vec<(Entity, Vec2)> {
+        self.cur
+            .units
+            .iter()
+            .zip(&self.instances)
+            .filter(|(u, _)| u.owner == LOCAL_PLAYER)
+            .filter_map(|(u, i)| Some((u.entity, self.camera.project(Vec3::from(i.centre), size)?)))
+            .collect()
+    }
+
+    /// Selects by a click at `a` or a box from `a` to `b`.
+    fn select_at(&mut self, a: Vec2, b: Vec2, size: Vec2, add: bool) {
+        let units = self.own_units_on_screen(size);
+        if a.distance(b) < DRAG_THRESHOLD {
+            match selection::nearest(units, b, PICK_RADIUS) {
+                Some(e) => self.selection.select([e], add),
+                None if !add => self.selection.clear(),
+                None => {}
+            }
+        } else {
+            self.selection.select(selection::in_rect(units, a, b), add);
+        }
+    }
+
+    fn control_group(&mut self, group: usize, assign: bool) {
+        if assign {
+            self.selection.assign_group(group);
+            return;
+        }
+        if !self.selection.recall_group(group) {
+            return;
+        }
+        let now = Instant::now();
+        if let Some((last, at)) = self.last_recall
+            && last == group
+            && now - at < DOUBLE_TAP
+        {
+            self.centre_on_selection();
+        }
+        self.last_recall = Some((group, now));
+    }
+
+    fn centre_on_selection(&mut self) {
+        let (mut sum, mut n) = (Vec2::ZERO, 0.0);
+        for u in self.cur.units.iter().filter(|u| self.selection.contains(u.entity)) {
+            sum += Vec2::new(u.position[0], u.position[2]);
+            n += 1.0;
+        }
+        if n > 0.0 {
+            self.camera.look_at(sum / n);
+        }
     }
 
     fn view(&mut self, aspect: f32) -> SceneView {
         profiling::scope!("interpolate");
         self.camera.focus_height = self.terrain.height_at(self.camera.focus);
-        interpolate(&self.prev, &self.cur, self.clock.alpha(), &mut self.instances);
+        let selection = &self.selection;
+        interpolate(&self.prev, &self.cur, self.clock.alpha(), |e| selection.contains(e), &mut self.instances);
         SceneView {
             view_proj: self.camera.view_proj(aspect),
             camera_position: self.camera.eye(),
@@ -108,6 +198,7 @@ impl Game {
             tick_ms: self.tick_ms,
             tick: self.world.tick(),
             units: self.cur.units.len(),
+            selected: self.selection.units().len(),
             state_hash,
             gpu: renderer.gpu_name(),
             validation_errors: renderer.validation_enabled().then(|| renderer.validation_errors()),
@@ -116,6 +207,11 @@ impl Game {
         let mut actions = Vec::new();
         let output = ctx.run_ui(input, |root| {
             actions = self.panel.show(root.ctx(), &info, &self.clock, &self.camera);
+            if let Some((a, b)) = self.drag
+                && a.distance(b) >= DRAG_THRESHOLD
+            {
+                draw_drag_box(root.ctx(), a, b);
+            }
         });
         for action in actions {
             match action {
@@ -130,6 +226,20 @@ impl Game {
 }
 
 /// Draws one frame, with the UI from `output` on top.
+/// The selection box, from pixel corners `a` and `b`.
+fn draw_drag_box(ctx: &egui::Context, a: Vec2, b: Vec2) {
+    let ppp = ctx.pixels_per_point();
+    let rect = egui::Rect::from_two_pos(egui::pos2(a.x / ppp, a.y / ppp), egui::pos2(b.x / ppp, b.y / ppp));
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    painter.rect_filled(rect, 0.0, egui::Color32::from_rgba_unmultiplied(200, 170, 90, 24));
+    painter.rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(220, 190, 110)),
+        egui::StrokeKind::Inside,
+    );
+}
+
 fn draw(renderer: &mut Renderer, game: &mut Game, ctx: &egui::Context, mut output: egui::FullOutput) -> Result<()> {
     let (width, height) = renderer.extent();
     let view = game.view(width as f32 / height as f32);
@@ -146,11 +256,21 @@ fn draw(renderer: &mut Renderer, game: &mut Game, ctx: &egui::Context, mut outpu
 }
 
 /// Runs `options.ticks` ticks, renders one frame offscreen and writes it as a PNG.
+///
+/// So that selection and movement show, the local army is selected and sent
+/// toward the map centre before the first tick.
 pub fn screenshot(options: &Options, path: &Path) -> Result<()> {
     let mut game = Game::new(options);
+    let own: Vec<Entity> = game.cur.units.iter().filter(|u| u.owner == LOCAL_PLAYER).map(|u| u.entity).collect();
+    game.selection.select(own.iter().copied(), false);
+    let centre = fixed_from_f32(game.terrain.size() / 2.0);
+    game.issue(Order::MoveTo { units: own, target: im_core::FVec2::new(centre, centre) });
     for _ in 0..options.ticks {
         game.step();
     }
+    // Pull back far enough to see both armies.
+    game.camera.look_at(Vec2::splat(game.terrain.size() / 2.0));
+    game.camera.distance = 330.0;
     let mut renderer = Renderer::new(Target::Offscreen { size: options.size }, &game.terrain.mesh())?;
     log::info!("rendering on {}", renderer.gpu_name());
     let ctx = egui::Context::default();
@@ -217,6 +337,7 @@ struct Running {
     window: Window,
     keys: HashSet<KeyCode>,
     cursor: Option<PhysicalPosition<f64>>,
+    modifiers: ModifiersState,
     rotating_from: Option<f64>,
     last_frame: Instant,
     stats: Stats,
@@ -262,6 +383,7 @@ impl App {
             window,
             keys: HashSet::new(),
             cursor: None,
+            modifiers: ModifiersState::empty(),
             rotating_from: None,
             last_frame: Instant::now(),
             stats: Stats::default(),
@@ -331,6 +453,9 @@ impl App {
     }
 
     fn order_move(&mut self) {
+        if self.game.selection.is_empty() {
+            return;
+        }
         let Some(r) = &self.running else { return };
         let Some(cursor) = r.cursor else { return };
         let size = r.window.inner_size();
@@ -342,8 +467,8 @@ impl App {
         let (origin, dir) = self.game.camera.ray(ndc, aspect);
         if let Some(hit) = self.game.terrain.raycast(origin, dir, 4.0 * self.game.terrain.size()) {
             let target = im_core::FVec2::new(fixed_from_f32(hit.x), fixed_from_f32(hit.y));
-            let units = self.game.world.units();
-            self.game.issue(Command::MoveTo { units, target });
+            let units = self.game.selection.units().to_vec();
+            self.game.issue(Order::MoveTo { units, target });
         }
     }
 
@@ -358,6 +483,23 @@ impl App {
 /// command carries it into the simulation, so every peer sees the same value.
 fn fixed_from_f32(v: f32) -> im_core::Fixed {
     im_core::Fixed::from_bits((v as f64 * (1u64 << im_core::Fixed::FRAC_BITS) as f64).round() as i64)
+}
+
+/// Control group for a number key: 1–9 are groups 1–9 and 0 is group 0.
+fn digit(code: KeyCode) -> Option<usize> {
+    const KEYS: [KeyCode; selection::GROUPS] = [
+        KeyCode::Digit0,
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+        KeyCode::Digit7,
+        KeyCode::Digit8,
+        KeyCode::Digit9,
+    ];
+    KEYS.iter().position(|k| *k == code)
 }
 
 fn key(r: &Running, code: KeyCode) -> f32 {
@@ -420,9 +562,14 @@ impl ApplicationHandler for App {
                 match code {
                     KeyCode::Escape => event_loop.exit(),
                     KeyCode::F1 if !event.repeat => self.game.panel.open = !self.game.panel.open,
-                    KeyCode::Space if !event.repeat => {
-                        let units = self.game.world.units();
-                        self.game.issue(Command::Wander { units });
+                    KeyCode::KeyX if !event.repeat && !self.game.selection.is_empty() => {
+                        let units = self.game.selection.units().to_vec();
+                        self.game.issue(Order::Stop { units });
+                    }
+                    _ if !event.repeat => {
+                        if let Some(group) = digit(code) {
+                            self.game.control_group(group, r.modifiers.control_key());
+                        }
                     }
                     _ => {}
                 }
@@ -433,7 +580,11 @@ impl ApplicationHandler for App {
                     r.rotating_from = Some(position.x);
                 }
                 r.cursor = Some(position);
+                if let Some((_, to)) = &mut self.game.drag {
+                    *to = Vec2::new(position.x as f32, position.y as f32);
+                }
             }
+            WindowEvent::ModifiersChanged(m) => r.modifiers = m.state(),
             WindowEvent::CursorLeft { .. } => r.cursor = None,
             WindowEvent::MouseWheel { delta, .. } if !consumed && !ctx.egui_wants_pointer_input() => {
                 let steps = match delta {
@@ -444,8 +595,22 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseInput { state, button, .. } => match (button, state) {
                 (MouseButton::Middle, ElementState::Released) => r.rotating_from = None,
+                // A drag ends wherever the button is let go, even over the UI.
+                (MouseButton::Left, ElementState::Released) => {
+                    if let Some((a, b)) = self.game.drag.take() {
+                        let size = r.window.inner_size();
+                        let size = Vec2::new(size.width as f32, size.height as f32);
+                        self.game.select_at(a, b, size, r.modifiers.shift_key());
+                    }
+                }
                 _ if consumed || ctx.egui_wants_pointer_input() => {}
                 (MouseButton::Middle, ElementState::Pressed) => r.rotating_from = r.cursor.map(|c| c.x),
+                (MouseButton::Left, ElementState::Pressed) => {
+                    self.game.drag = r.cursor.map(|c| {
+                        let p = Vec2::new(c.x as f32, c.y as f32);
+                        (p, p)
+                    });
+                }
                 (MouseButton::Right, ElementState::Pressed) => self.order_move(),
                 _ => {}
             },

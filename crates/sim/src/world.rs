@@ -1,30 +1,25 @@
 //! The simulated world and its tick.
 
-use crate::{Command, TICK_DT, Terrain};
+use crate::{Command, Order, PlayerId, TICK_DT, Terrain};
 use im_core::{FVec2, Fixed, Pcg32, StateHasher};
 use im_ecs::{Entities, Entity, Storage};
+
+/// Players in a match. Two for now: the local player and one opponent.
+pub const PLAYERS: PlayerId = 2;
 
 #[derive(Clone, Debug)]
 pub struct SimConfig {
     pub seed: u64,
-    pub unit_count: u32,
+    pub units_per_player: u32,
     pub terrain_cells: u32,
     pub cell_size: Fixed,
 }
 
 impl Default for SimConfig {
-    /// A 512 m map with 1,000 units: the Phase 1 benchmark scene.
+    /// A 512 m map with two armies of 500: the Phase 2 test scene.
     fn default() -> Self {
-        SimConfig { seed: 1, unit_count: 1000, terrain_cells: 256, cell_size: Fixed::from_int(2) }
+        SimConfig { seed: 1, units_per_player: 500, terrain_cells: 256, cell_size: Fixed::from_int(2) }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MoveMode {
-    /// Pick a new random destination on arrival.
-    Wander,
-    /// Stay at the destination on arrival.
-    Hold,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,19 +27,20 @@ pub struct Mover {
     pub target: FVec2,
     /// Metres per second.
     pub speed: Fixed,
-    pub mode: MoveMode,
+    /// False once the unit has arrived or been stopped.
+    pub moving: bool,
 }
 
-/// Units keep this far from the map edge when wandering.
+/// Units are kept this far from the map edge.
 const EDGE_MARGIN: Fixed = Fixed::from_int(4);
+/// Gap between units in a starting army.
+const SPAWN_SPACING: Fixed = Fixed::from_ratio(5, 2);
 /// Gap between units in a move formation.
 const FORMATION_SPACING: Fixed = Fixed::from_int(2);
 /// Edge length of a unit's placeholder cube.
 const UNIT_SIZE: f32 = 1.2;
 const MIN_SPEED: Fixed = Fixed::from_int(3);
 const MAX_SPEED: Fixed = Fixed::from_int(8);
-/// Number of distinct placeholder colours.
-const TINTS: u32 = 4;
 
 pub struct World {
     tick: u64,
@@ -53,7 +49,7 @@ pub struct World {
     entities: Entities,
     positions: Storage<FVec2>,
     movers: Storage<Mover>,
-    tints: Storage<u8>,
+    owners: Storage<PlayerId>,
 }
 
 impl World {
@@ -66,17 +62,24 @@ impl World {
             entities: Entities::new(),
             positions: Storage::new(),
             movers: Storage::new(),
-            tints: Storage::new(),
+            owners: Storage::new(),
         };
-        for _ in 0..config.unit_count {
-            let e = world.entities.spawn();
-            let at = world.random_point();
-            let target = world.random_point();
-            let speed = world.rng.range(MIN_SPEED, MAX_SPEED);
-            let tint = world.rng.below(TINTS) as u8;
-            world.positions.insert(e, at);
-            world.movers.insert(e, Mover { target, speed, mode: MoveMode::Wander });
-            world.tints.insert(e, tint);
+        let size = world.terrain.size();
+        for player in 0..PLAYERS {
+            // Armies face each other across the map: player 0 in the west, player 1 in the east.
+            let x = if player == 0 { size * Fixed::from_ratio(1, 5) } else { size * Fixed::from_ratio(4, 5) };
+            let centre = FVec2::new(x, size * Fixed::HALF);
+            let count = config.units_per_player as usize;
+            for slot in 0..count {
+                let e = world.entities.spawn();
+                let jitter =
+                    FVec2::new(world.rng.range(-Fixed::HALF, Fixed::HALF), world.rng.range(-Fixed::HALF, Fixed::HALF));
+                let at = world.clamp_to_map(centre + grid_offset(slot, count, SPAWN_SPACING) + jitter);
+                let speed = world.rng.range(MIN_SPEED, MAX_SPEED);
+                world.positions.insert(e, at);
+                world.movers.insert(e, Mover { target: at, speed, moving: false });
+                world.owners.insert(e, player);
+            }
         }
         world
     }
@@ -102,6 +105,10 @@ impl World {
         self.movers.get(e).copied()
     }
 
+    pub fn owner(&self, e: Entity) -> Option<PlayerId> {
+        self.owners.get(e).copied()
+    }
+
     /// Advances one tick: applies `commands` in order, then runs the systems.
     pub fn step(&mut self, commands: &[Command]) {
         for command in commands {
@@ -112,22 +119,30 @@ impl World {
     }
 
     fn apply(&mut self, command: &Command) {
-        match command {
-            Command::MoveTo { units, target } => {
+        // Units that died after the order was issued, and units the player does
+        // not own, are skipped: the first is normal under lockstep, the second
+        // would be a cheat or a bug.
+        let owned = |world: &World, units: &[Entity]| -> Vec<Entity> {
+            units.iter().copied().filter(|e| world.owners.get(*e) == Some(&command.player)).collect()
+        };
+        match &command.order {
+            Order::MoveTo { units, target } => {
                 let target = self.clamp_to_map(*target);
-                // Units that died after the order was issued are skipped, which is normal under lockstep.
-                let live: Vec<Entity> = units.iter().copied().filter(|e| self.movers.contains(*e)).collect();
-                for (slot, e) in live.iter().enumerate() {
-                    let spot = self.clamp_to_map(target + formation_offset(slot, live.len()));
-                    let mover = self.movers.get_mut(*e).expect("filtered to units with movers");
-                    mover.target = spot;
-                    mover.mode = MoveMode::Hold;
+                let units = owned(self, units);
+                for (slot, e) in units.iter().enumerate() {
+                    let spot = self.clamp_to_map(target + grid_offset(slot, units.len(), FORMATION_SPACING));
+                    if let Some(mover) = self.movers.get_mut(*e) {
+                        mover.target = spot;
+                        mover.moving = true;
+                    }
                 }
             }
-            Command::Wander { units } => {
-                for e in units {
-                    if let Some(mover) = self.movers.get_mut(*e) {
-                        mover.mode = MoveMode::Wander;
+            Order::Stop { units } => {
+                for e in owned(self, units) {
+                    let here = self.positions.get(e).copied();
+                    if let (Some(mover), Some(here)) = (self.movers.get_mut(e), here) {
+                        mover.target = here;
+                        mover.moving = false;
                     }
                 }
             }
@@ -135,18 +150,18 @@ impl World {
     }
 
     fn move_units(&mut self) {
-        let (lo, hi) = self.bounds();
-        let World { movers, positions, rng, .. } = self;
+        let World { movers, positions, .. } = self;
         for (e, mover) in movers.iter_mut() {
+            if !mover.moving {
+                continue;
+            }
             let Some(pos) = positions.get_mut(e) else { continue };
             let to_target = mover.target - *pos;
             let distance = to_target.length();
             let step = mover.speed * TICK_DT;
             if distance <= step {
                 *pos = mover.target;
-                if mover.mode == MoveMode::Wander {
-                    mover.target = FVec2::new(rng.range(lo.x, hi.x), rng.range(lo.y, hi.y));
-                }
+                mover.moving = false;
             } else {
                 *pos += to_target * (step / distance);
             }
@@ -161,11 +176,6 @@ impl World {
     fn clamp_to_map(&self, p: FVec2) -> FVec2 {
         let (lo, hi) = self.bounds();
         p.clamp(lo, hi)
-    }
-
-    fn random_point(&mut self) -> FVec2 {
-        let (lo, hi) = self.bounds();
-        FVec2::new(self.rng.range(lo.x, hi.x), self.rng.range(lo.y, hi.y))
     }
 
     /// A hash of everything that can change. Peers compare it each tick to detect desyncs.
@@ -185,10 +195,10 @@ impl World {
             if let Some(m) = self.movers.get(e) {
                 h.write_fvec2(m.target);
                 h.write_fixed(m.speed);
-                h.write_u8(m.mode as u8);
+                h.write_u8(m.moving as u8);
             }
-            if let Some(t) = self.tints.get(e) {
-                h.write_u8(*t);
+            if let Some(o) = self.owners.get(e) {
+                h.write_u8(*o);
             }
         }
         h.finish()
@@ -205,23 +215,20 @@ impl World {
                 entity: e,
                 position: [p.x.to_f32(), ground + UNIT_SIZE / 2.0, p.y.to_f32()],
                 size: UNIT_SIZE,
-                tint: self.tints.get(e).copied().unwrap_or(0),
+                owner: self.owners.get(e).copied().unwrap_or(0),
             });
         }
     }
 }
 
-/// Offset of formation slot `slot` of `count` in a square grid centred on the target.
-fn formation_offset(slot: usize, count: usize) -> FVec2 {
+/// Offset of slot `slot` of `count` in a square grid of `spacing` centred on the origin.
+fn grid_offset(slot: usize, count: usize, spacing: Fixed) -> FVec2 {
     let columns = (Fixed::from_int(count as i32).sqrt().floor_int() as usize).max(1);
     let columns = if columns * columns < count { columns + 1 } else { columns };
     let (col, row) = ((slot % columns) as i32, (slot / columns) as i32);
     let rows = count.div_ceil(columns) as i32;
     let half = |n: i32| Fixed::from_ratio(n - 1, 2);
-    FVec2::new(
-        (Fixed::from_int(col) - half(columns as i32)) * FORMATION_SPACING,
-        (Fixed::from_int(row) - half(rows)) * FORMATION_SPACING,
-    )
+    FVec2::new((Fixed::from_int(col) - half(columns as i32)) * spacing, (Fixed::from_int(row) - half(rows)) * spacing)
 }
 
 /// One unit as the renderer sees it. Floats are for display only.
@@ -231,7 +238,7 @@ pub struct UnitView {
     /// Centre of the unit in world space: `x` east, `y` up, `z` south.
     pub position: [f32; 3],
     pub size: f32,
-    pub tint: u8,
+    pub owner: PlayerId,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -246,18 +253,18 @@ mod tests {
 
     #[test]
     fn formation_is_centred_and_spaced() {
-        let offsets: Vec<FVec2> = (0..4).map(|s| formation_offset(s, 4)).collect();
+        let offsets: Vec<FVec2> = (0..4).map(|s| grid_offset(s, 4, FORMATION_SPACING)).collect();
         assert_eq!(
             offsets,
             vec![FVec2::from_ints(-1, -1), FVec2::from_ints(1, -1), FVec2::from_ints(-1, 1), FVec2::from_ints(1, 1)]
         );
-        assert_eq!(formation_offset(0, 1), FVec2::ZERO);
+        assert_eq!(grid_offset(0, 1, FORMATION_SPACING), FVec2::ZERO);
     }
 
     #[test]
     fn formation_slots_are_distinct_for_awkward_counts() {
         for count in [2, 3, 5, 7, 10, 99] {
-            let mut seen: Vec<FVec2> = (0..count).map(|s| formation_offset(s, count)).collect();
+            let mut seen: Vec<FVec2> = (0..count).map(|s| grid_offset(s, count, FORMATION_SPACING)).collect();
             seen.sort_by_key(|v| (v.x, v.y));
             seen.dedup();
             assert_eq!(seen.len(), count, "count {count}");

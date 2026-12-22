@@ -1,11 +1,14 @@
 //! Turns simulation snapshots into what the renderer draws.
 
 use glam::{Vec2, Vec3};
+use im_ecs::Entity;
 use im_render::{MeshData, UnitInstance, mesh};
 use im_sim::{Snapshot, Terrain};
 
-/// Placeholder unit colours (linear RGB): olive drab, oxide red, steel blue, ochre.
-const TINT_COLORS: [[f32; 3]; 4] = [[0.09, 0.11, 0.04], [0.3, 0.035, 0.02], [0.04, 0.075, 0.16], [0.36, 0.2, 0.02]];
+/// Placeholder army colours by owner (linear RGB): olive drab, oxide red.
+const OWNER_COLORS: [[f32; 3]; 2] = [[0.09, 0.11, 0.04], [0.3, 0.035, 0.02]];
+/// Selected units are drawn in pale brass until there is a proper selection decal.
+const SELECTED_COLOR: [f32; 3] = [0.75, 0.6, 0.25];
 
 /// The terrain as floats, for rendering and mouse picking.
 pub struct TerrainView {
@@ -74,7 +77,13 @@ impl TerrainView {
 
 /// Unit instances blended between the previous and current tick by `alpha` (0..=1).
 /// Both snapshots list units in entity-index order.
-pub fn interpolate(prev: &Snapshot, cur: &Snapshot, alpha: f32, out: &mut Vec<UnitInstance>) {
+pub fn interpolate(
+    prev: &Snapshot,
+    cur: &Snapshot,
+    alpha: f32,
+    selected: impl Fn(Entity) -> bool,
+    out: &mut Vec<UnitInstance>,
+) {
     out.clear();
     let mut old = prev.units.iter().peekable();
     for unit in &cur.units {
@@ -84,7 +93,8 @@ pub fn interpolate(prev: &Snapshot, cur: &Snapshot, alpha: f32, out: &mut Vec<Un
             _ => unit.position, // new this tick
         };
         let p = Vec3::from(from).lerp(Vec3::from(unit.position), alpha);
-        let c = TINT_COLORS[unit.tint as usize % TINT_COLORS.len()];
+        let c =
+            if selected(unit.entity) { SELECTED_COLOR } else { OWNER_COLORS[unit.owner as usize % OWNER_COLORS.len()] };
         out.push(UnitInstance { centre: p.to_array(), size: unit.size, color: [c[0], c[1], c[2], 1.0] });
     }
 }
@@ -100,7 +110,7 @@ mod tests {
     }
 
     fn world() -> World {
-        World::new(&SimConfig { seed: 3, unit_count: 10, terrain_cells: 32, cell_size: Fixed::from_int(2) })
+        World::new(&SimConfig { seed: 3, units_per_player: 5, terrain_cells: 32, cell_size: Fixed::from_int(2) })
     }
 
     #[test]
@@ -149,7 +159,7 @@ mod tests {
                     entity: im_ecs::Entity::from_parts(i, 0),
                     position: [x, 0.0, 0.0],
                     size: 1.0,
-                    tint: 0,
+                    owner: 0,
                 })
                 .collect(),
         }
@@ -160,8 +170,17 @@ mod tests {
         let prev = snapshot(&[(0, 0.0), (2, 10.0), (3, 20.0)]);
         let cur = snapshot(&[(0, 4.0), (1, 7.0), (3, 30.0)]);
         let mut out = Vec::new();
-        interpolate(&prev, &cur, 0.25, &mut out);
+        interpolate(&prev, &cur, 0.25, |_| false, &mut out);
         let xs: Vec<f32> = out.iter().map(|u| u.centre[0]).collect();
         assert_eq!(xs, vec![1.0, 7.0, 22.5]);
+    }
+
+    #[test]
+    fn selected_units_stand_out_from_their_army() {
+        let cur = snapshot(&[(0, 0.0), (1, 1.0)]);
+        let mut out = Vec::new();
+        interpolate(&cur, &cur, 1.0, |e| e.index() == 1, &mut out);
+        assert_eq!(out[0].color[..3], OWNER_COLORS[0]);
+        assert_eq!(out[1].color[..3], SELECTED_COLOR);
     }
 }

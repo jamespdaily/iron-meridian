@@ -4,12 +4,22 @@ use im_core::FVec2;
 use im_ecs::Entity;
 use std::collections::BTreeMap;
 
+/// A player slot. Player 0 is the local player in single-player games.
+pub type PlayerId = u8;
+
+/// An order from one player. The simulation applies it only to units that player owns.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Command {
+pub struct Command {
+    pub player: PlayerId,
+    pub order: Order,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Order {
     /// Move the units to `target` in a square formation, then hold there.
     MoveTo { units: Vec<Entity>, target: FVec2 },
-    /// Let the units roam the map on their own.
-    Wander { units: Vec<Entity> },
+    /// Halt where they stand.
+    Stop { units: Vec<Entity> },
 }
 
 /// Commands waiting for the tick they are due on, in issue order.
@@ -44,8 +54,8 @@ mod tests {
     #[test]
     fn commands_come_out_on_their_tick_in_issue_order() {
         let mut s = CommandSchedule::new();
-        let a = Command::Wander { units: vec![] };
-        let b = Command::MoveTo { units: vec![], target: FVec2::ZERO };
+        let a = Command { player: 0, order: Order::Stop { units: vec![] } };
+        let b = Command { player: 1, order: Order::MoveTo { units: vec![], target: FVec2::ZERO } };
         s.schedule(5, a.clone());
         s.schedule(3, b.clone());
         s.schedule(5, b.clone());

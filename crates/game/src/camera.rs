@@ -82,6 +82,22 @@ impl RtsCamera {
         proj * view::look_at_mat4(self.eye(), self.target(), Vec3::Y)
     }
 
+    /// Where a world point appears on a `size`-pixel screen, origin top left;
+    /// `None` if it is behind the camera.
+    pub fn project(&self, point: Vec3, size: Vec2) -> Option<Vec2> {
+        let clip = self.view_proj(size.x / size.y) * point.extend(1.0);
+        if clip.w <= 0.0 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        Some(Vec2::new((ndc.x + 1.0) * 0.5 * size.x, (1.0 - ndc.y) * 0.5 * size.y))
+    }
+
+    /// Centres the view on a ground point, keeping the zoom and rotation.
+    pub fn look_at(&mut self, point: Vec2) {
+        self.focus = point.clamp(self.bounds.0, self.bounds.1);
+    }
+
     /// The world-space ray through a point on screen, `ndc` in -1..=1 with +y up.
     pub fn ray(&self, ndc: Vec2, aspect: f32) -> (Vec3, Vec3) {
         let inv = self.view_proj(aspect).inverse();
@@ -142,6 +158,28 @@ mod tests {
         let (origin, dir) = c.ray(Vec2::ZERO, 16.0 / 9.0);
         let to_target = (c.target() - origin).normalize();
         assert!(dir.dot(to_target) > 0.9999, "{dir} vs {to_target}");
+    }
+
+    #[test]
+    fn projection_puts_the_focus_mid_screen_and_drops_points_behind() {
+        let c = camera();
+        let size = Vec2::new(1600.0, 900.0);
+        let p = c.project(c.target(), size).unwrap();
+        assert!((p - size / 2.0).length() < 0.01, "{p}");
+        let behind = c.eye() + (c.eye() - c.target());
+        assert_eq!(c.project(behind, size), None);
+    }
+
+    #[test]
+    fn projected_point_round_trips_through_the_picking_ray() {
+        let c = camera();
+        let size = Vec2::new(1280.0, 720.0);
+        let world = c.target() + Vec3::new(30.0, 0.0, -20.0);
+        let px = c.project(world, size).unwrap();
+        let ndc = Vec2::new(px.x / size.x * 2.0 - 1.0, 1.0 - px.y / size.y * 2.0);
+        let (origin, dir) = c.ray(ndc, size.x / size.y);
+        let along = (world - origin).dot(dir);
+        assert!((origin + dir * along - world).length() < 0.01);
     }
 
     #[test]
