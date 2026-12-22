@@ -135,7 +135,7 @@ impl Skeleton {
 }
 
 /// Reads a .webp and halves it down to a single texel.
-fn texture(path: &Path, srgb: bool) -> Result<Texture> {
+pub(super) fn texture(path: &Path, srgb: bool) -> Result<Texture> {
     let mut decoder = image_webp::WebPDecoder::new(BufReader::new(std::fs::File::open(path)?))?;
     let size = decoder.dimensions();
     let mut texels = vec![0; decoder.output_buffer_size().context("too large")?];

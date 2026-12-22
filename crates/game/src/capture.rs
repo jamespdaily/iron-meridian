@@ -187,7 +187,8 @@ fn battle_screenshot(game: &mut Game, ticks: u64) {
 }
 
 fn renderer(game: &Game, target: Target) -> Result<Renderer> {
-    Renderer::new(target, &game.terrain.mesh(), &models::all(), &models::figures(&front::data()?)?)
+    let data = front::data()?;
+    Renderer::new(target, &game.terrain.mesh(), &models::ground(&data)?, &models::all(), &models::figures(&data)?)
 }
 
 fn render_screenshot(game: &mut Game, options: &Options, path: &Path) -> Result<()> {

@@ -8,8 +8,8 @@ use bytemuck::Zeroable;
 use glam::camera::rh::{proj::directx, view};
 use glam::{Affine3A, Mat4, Quat, Vec3, vec2};
 use im_render::{
-    DrawList, EguiFrame, Figure, FigureCopy, FigureMesh, FigureVertex, Light, Mark, ModelInstance, ModelMesh,
-    ModelVertex, Particle, Renderer, SceneView, Target, Texture, UiFrame, egui, mesh,
+    DrawList, EguiFrame, Figure, FigureCopy, FigureMesh, FigureVertex, Ground, GroundMaterial, Light, Mark,
+    ModelInstance, ModelMesh, ModelVertex, Particle, Renderer, SceneView, Target, Texture, UiFrame, egui, mesh,
 };
 use im_ui::{Art, Brush, Canvas, Color};
 
@@ -64,8 +64,16 @@ fn renderer_with(figures: &[Figure]) -> Renderer {
     let _ = env_logger::builder().is_test(true).try_init();
     // A flat 32 m square at height 0.
     let ground = mesh::heightfield(&vec![0.0; 17 * 17], 16, 2.0);
-    let r = Renderer::new(Target::Offscreen { size: (W, H) }, &ground, &[ModelMesh::default(), cube()], figures)
-        .expect("a Vulkan device");
+    let soil = || GroundMaterial::plain([110, 100, 70]);
+    let materials = Ground { turf: soil(), mud: soil(), gravel: soil(), rock: soil() };
+    let r = Renderer::new(
+        Target::Offscreen { size: (W, H) },
+        &ground,
+        &materials,
+        &[ModelMesh::default(), cube()],
+        figures,
+    )
+    .expect("a Vulkan device");
     if std::env::var("IM_VALIDATION").as_deref() == Ok("1") {
         assert!(r.validation_enabled(), "IM_VALIDATION=1 but the validation layer did not load");
     }

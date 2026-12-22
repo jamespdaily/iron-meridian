@@ -15,6 +15,7 @@ macro_rules! shader {
     };
 }
 
+const GRASS: &[u8] = shader!("grass");
 const TERRAIN: &[u8] = shader!("terrain");
 const MODEL: &[u8] = shader!("model");
 const FIGURE: &[u8] = shader!("figure");
@@ -106,8 +107,8 @@ impl Interface {
 /// What the vertex shader reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Input {
-    /// Nothing: a triangle over the whole screen, made from the vertex index.
-    Screen,
+    /// Nothing: the shader makes every corner from its number.
+    None,
     Terrain,
     /// A model plus one [`ModelInstance`] per copy.
     Model,
@@ -154,6 +155,12 @@ struct Spec<'a> {
     blend: Blend,
 }
 
+/// Standing grass casts no shadows, being too thin for them.
+pub struct Grass {
+    pub depth: vk::Pipeline,
+    pub color: vk::Pipeline,
+}
+
 /// One mesh shader's pipelines.
 pub struct Solid {
     pub shadow: vk::Pipeline,
@@ -167,9 +174,12 @@ pub struct Pipelines {
     pub scene: Interface,
     /// One figure's textures and their sampler, on top of `scene`.
     pub figure: Interface,
+    /// The ground's materials, two images each, their sampler, and its heights, on top of `scene`.
+    pub ground: Interface,
     /// Full-screen passes and the UI: two images and a sampler.
     pub screen: Interface,
     pub terrain: Solid,
+    pub grass: Grass,
     pub models: Solid,
     pub figures: Solid,
     pub sky: vk::Pipeline,
@@ -203,6 +213,8 @@ impl Pipelines {
         )?;
         let figure = [D::SAMPLED_IMAGE, D::SAMPLED_IMAGE, D::SAMPLED_IMAGE, D::SAMPLER];
         let figure = Interface::new(device, &figure, Some(&scene))?;
+        let ground = [vec![D::SAMPLED_IMAGE; 8], vec![D::SAMPLER, D::STORAGE_BUFFER]].concat();
+        let ground = Interface::new(device, &ground, Some(&scene))?;
         let screen = [D::UNIFORM_BUFFER, D::SAMPLED_IMAGE, D::SAMPLED_IMAGE, D::SAMPLER];
         let screen = Interface::new(device, &screen, None)?;
         let one = vk::SampleCountFlags::TYPE_1;
@@ -217,17 +229,25 @@ impl Pipelines {
                 color: make(c"vs_main", Some(HDR_FORMAT), Depth::Test, SAMPLES)?,
             })
         };
+        let grass = |color, depth| {
+            let (spv, vertex, input) = (GRASS, c"vs_main", Input::None);
+            create(
+                device,
+                ground.layout,
+                &Spec { spv, vertex, color, input, depth, samples: SAMPLES, blend: Blend::Replace },
+            )
+        };
         let drawn = |spv, format, input, blend| {
             let spec =
                 Spec { spv, vertex: c"vs_main", color: Some(format), input, depth: Depth::None, samples: one, blend };
             create(device, screen.layout, &spec)
         };
-        let full = |spv, format, blend| drawn(spv, format, Input::Screen, blend);
+        let full = |spv, format, blend| drawn(spv, format, Input::None, blend);
         let sky = Spec {
             spv: SKY,
             vertex: c"vs_main",
             color: Some(HDR_FORMAT),
-            input: Input::Screen,
+            input: Input::None,
             depth: Depth::Test,
             samples: SAMPLES,
             blend: Blend::Replace,
@@ -238,7 +258,8 @@ impl Pipelines {
             create(device, scene.layout, &spec)
         };
         Ok(Pipelines {
-            terrain: solid(TERRAIN, Input::Terrain, scene.layout)?,
+            terrain: solid(TERRAIN, Input::Terrain, ground.layout)?,
+            grass: Grass { depth: grass(None, Depth::Write)?, color: grass(Some(HDR_FORMAT), Depth::Test)? },
             models: solid(MODEL, Input::Model, scene.layout)?,
             figures: solid(FIGURE, Input::Figure, figure.layout)?,
             sky: create(device, scene.layout, &sky)?,
@@ -252,6 +273,7 @@ impl Pipelines {
             ui: drawn(UI, output, Input::Ui, Blend::Over)?,
             scene,
             figure,
+            ground,
             screen,
         })
     }
@@ -260,6 +282,8 @@ impl Pipelines {
         let solids =
             [&self.terrain, &self.models, &self.figures].into_iter().flat_map(|s| [s.shadow, s.depth, s.color]);
         let rest = [
+            self.grass.depth,
+            self.grass.color,
             self.sky,
             self.particles,
             self.marks,
@@ -276,6 +300,7 @@ impl Pipelines {
         }
         self.scene.destroy(device);
         self.figure.destroy(device);
+        self.ground.destroy(device);
         self.screen.destroy(device);
     }
 }
@@ -305,7 +330,7 @@ fn create(device: &ash::Device, layout: vk::PipelineLayout, spec: &Spec) -> Resu
     let used =
         |all: &'static [(u32, vk::Format, u32)], places: usize| if positions_only { &all[..places] } else { all };
     match spec.input {
-        Input::Screen => {}
+        Input::None => {}
         Input::Terrain => binding(size_of::<Vertex>(), Rate::VERTEX, used(&TERRAIN_VERTEX, 1)),
         Input::Model => {
             binding(size_of::<ModelVertex>(), Rate::VERTEX, used(&MODEL_VERTEX, 1));

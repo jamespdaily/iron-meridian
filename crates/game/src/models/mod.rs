@@ -9,8 +9,9 @@ mod figure;
 pub mod kit;
 pub mod soldier;
 
+use anyhow::Context;
 use glam::Vec3;
-use im_render::ModelMesh;
+use im_render::{Ground, GroundMaterial, ModelMesh};
 use im_sim::BuildingKind;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -114,6 +115,23 @@ impl Figure {
 /// Loads every figure from the `data` folder, in the order of [`Figure`]'s numbers.
 pub fn figures(data: &Path) -> anyhow::Result<Vec<im_render::Figure>> {
     Figure::ALL.iter().map(|f| f.skeleton().load(&data.join("figures"), f.name())).collect()
+}
+
+/// Loads what the ground is made of from the `data` folder.
+pub fn ground(data: &Path) -> anyhow::Result<Ground> {
+    let material = |name: &str| {
+        let picture = |kind: &str, srgb: bool| {
+            let path = data.join("ground").join(format!("{name}_{kind}.webp"));
+            figure::texture(&path, srgb).with_context(|| format!("loading {}", path.display()))
+        };
+        anyhow::Ok(GroundMaterial { color: picture("color", true)?, surface: picture("surface", false)? })
+    };
+    std::thread::scope(|s| {
+        let [turf, mud, gravel] = ["turf", "mud", "gravel"].map(|name| s.spawn(move || material(name)));
+        let rock = material("rock")?;
+        let [turf, mud, gravel] = [turf, mud, gravel].map(|m| m.join().expect("a loader panicked"));
+        Ok(Ground { turf: turf?, mud: mud?, gravel: gravel?, rock })
+    })
 }
 
 /// A building's height to its main roof, for picking and for rising out of the ground.

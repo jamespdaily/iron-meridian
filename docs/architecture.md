@@ -208,7 +208,7 @@ Phase 4 lands in slices, each its own pull request: **lighting (4a)**, **Diesel 
 1. **Shadows:** four sun cascades of 2048² in one atlas. Each covers a sphere around its slice of the view and moves in whole texels, so edges don't crawl as the camera moves. The camera says how near and far the ground on screen can be, so no resolution goes to empty air.
 2. **Depth:** solids only, four samples a pixel, also resolved to one sample for the next pass. The scene pass then shades only what is visible.
 3. **Occlusion:** Scalable Ambient Obscurance and a depth-aware 4 × 4 blur. It darkens only light from the sky, never the sun.
-4. **Scene:** four samples a pixel. GGX for the sun, an analytic sky for ambient light and reflections, drifting cloud shadow, and haze that thickens in low ground and glows towards the sun. The ground's material is procedural, and noise layers finer than a pixel fade out instead of shimmering.
+4. **Scene:** four samples a pixel. GGX for the sun, an analytic sky for ambient light and reflections, drifting cloud shadow, and haze that thickens in low ground and glows towards the sun. Noise layers finer than a pixel fade out instead of shimmering.
 5. **Bloom:** a chain of up to six half-size steps, down and back up.
 6. **Tone map:** exposure, an ACES film curve, a slight grade, vignette and dither. The UI draws after it, so its colours are exact.
 
@@ -229,6 +229,11 @@ MSAA rather than TAA: it needs no motion vectors and never smears small moving u
 - **What is left behind:** wrecks burn and sink, and a fallen building goes down into its own rubble, which stays a while or until something is built over it.
 
 Two passes join the list in 4a: ground marks first, only when there are new ones, and effects between the scene and bloom, only when there are particles.
+
+**The ground.** Four materials (turf, mud, gravel and rock), each four metres square, are real shapes photographed from straight above in Blender (`art/ground`). They ship as finished textures in `data/ground`. `shaders/lib/ground.wgsl` decides what lies where, from slope, noise and the ground marks, and the ground and the grass on it both ask it.
+
+- **Blending is by height,** so mud fills the gaps between stones instead of fading across them. Each material is laid two ways in patches, which hides that it repeats. Cliffs take their rock from the side, so its beds stay level.
+- **Standing grass** covers what is near the camera, up to 85 metres off. The CPU only picks which eight-metre patches are in view; the vertex shader makes every blade from its number, so nothing is stored. Blades lie down where tracks have passed and are gone where the ground is burnt. They receive shadows but cast none.
 
 **4d, sound.** Every sound is made in code when the game starts (`crates/audio`), from noise, filters and struck-metal partials, for the same reasons as the models. There are no sound files. `kira` does the playing; the rules for what is heard are ours and are tested without a sound card.
 
