@@ -1,7 +1,6 @@
 //! Shader interfaces and graphics pipelines.
 
-use crate::mesh::Vertex;
-use crate::renderer::UnitInstance;
+use crate::mesh::{ModelInstance, ModelVertex, Vertex};
 use crate::targets::DEPTH_FORMAT;
 use anyhow::Result;
 use ash::vk;
@@ -15,13 +14,22 @@ macro_rules! shader {
 }
 
 const TERRAIN: &[u8] = shader!("terrain");
-const UNIT: &[u8] = shader!("unit");
+const MODEL: &[u8] = shader!("model");
 const SKY: &[u8] = shader!("sky");
 const AO: &[u8] = shader!("ao");
 const AO_BLUR: &[u8] = shader!("ao_blur");
 const BLOOM_DOWN: &[u8] = shader!("bloom_down");
 const BLOOM_UP: &[u8] = shader!("bloom_up");
 const TONEMAP: &[u8] = shader!("tonemap");
+
+/// Vertex inputs as (shader location, format, byte offset), those that say where things are first.
+type Inputs<const N: usize> = [(u32, vk::Format, u32); N];
+const F1: vk::Format = vk::Format::R32_SFLOAT;
+const F3: vk::Format = vk::Format::R32G32B32_SFLOAT;
+const F4: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
+const TERRAIN_VERTEX: Inputs<2> = [(0, F3, 0), (1, F3, 12)];
+const MODEL_VERTEX: Inputs<5> = [(0, F3, 0), (1, F3, 12), (2, F4, 24), (3, F4, 40), (4, F1, 56)];
+const MODEL_INSTANCE: Inputs<6> = [(5, F4, 0), (6, F4, 16), (7, F4, 32), (8, F4, 48), (9, F4, 64), (10, F1, 80)];
 
 /// Bytes of push constants every pipeline accepts: one `vec4`.
 pub const PUSH_SIZE: u32 = 16;
@@ -78,9 +86,9 @@ impl Interface {
 enum Input {
     /// Nothing: a triangle over the whole screen, made from the vertex index.
     Screen,
-    Mesh,
-    /// A mesh plus one [`UnitInstance`] per copy.
-    Instanced,
+    Terrain,
+    /// A model plus one [`ModelInstance`] per copy.
+    Model,
 }
 
 /// How a pipeline treats the depth buffer.
@@ -120,7 +128,7 @@ pub struct Pipelines {
     /// Full-screen passes: two images and a sampler.
     pub screen: Interface,
     pub terrain: Solid,
-    pub units: Solid,
+    pub models: Solid,
     pub sky: vk::Pipeline,
     pub ao: vk::Pipeline,
     pub ao_blur: vk::Pipeline,
@@ -169,8 +177,8 @@ impl Pipelines {
             additive: false,
         };
         Ok(Pipelines {
-            terrain: solid(TERRAIN, Input::Mesh)?,
-            units: solid(UNIT, Input::Instanced)?,
+            terrain: solid(TERRAIN, Input::Terrain)?,
+            models: solid(MODEL, Input::Model)?,
             sky: create(device, scene.layout, &sky)?,
             ao: full(AO, OCCLUSION_FORMAT, false)?,
             ao_blur: full(AO_BLUR, OCCLUSION_FORMAT, false)?,
@@ -183,7 +191,7 @@ impl Pipelines {
     }
 
     pub fn destroy(&self, device: &ash::Device) {
-        let solids = [&self.terrain, &self.units].into_iter().flat_map(|s| [s.shadow, s.depth, s.color]);
+        let solids = [&self.terrain, &self.models].into_iter().flat_map(|s| [s.shadow, s.depth, s.color]);
         let rest = [self.sky, self.ao, self.ao_blur, self.bloom_down, self.bloom_up, self.tonemap];
         for pipeline in solids.chain(rest) {
             // SAFETY: the caller guarantees nothing uses it any more.
@@ -206,33 +214,24 @@ fn create(device: &ash::Device, layout: vk::PipelineLayout, spec: &Spec) -> Resu
 
     let mut bindings = Vec::new();
     let mut attributes = Vec::new();
-    let mut attribute = |location, binding, format, offset| {
-        attributes.push(vk::VertexInputAttributeDescription { location, binding, format, offset });
+    let mut binding = |stride: usize, input_rate, formats: &[(u32, vk::Format, u32)]| {
+        let binding = bindings.len() as u32;
+        bindings.push(vk::VertexInputBindingDescription { binding, stride: stride as u32, input_rate });
+        for &(location, format, offset) in formats {
+            attributes.push(vk::VertexInputAttributeDescription { location, binding, format, offset });
+        }
     };
-    let f3 = vk::Format::R32G32B32_SFLOAT;
-    let f4 = vk::Format::R32G32B32A32_SFLOAT;
+    use vk::VertexInputRate as Rate;
     // Shadow maps need only where things are, not which way they face or their colour.
     let positions_only = spec.depth == Depth::WriteBiased;
-    if spec.input != Input::Screen {
-        bindings.push(vk::VertexInputBindingDescription {
-            binding: 0,
-            stride: size_of::<Vertex>() as u32,
-            input_rate: vk::VertexInputRate::VERTEX,
-        });
-        attribute(0, 0, f3, 0);
-        if !positions_only {
-            attribute(1, 0, f3, 12);
-        }
-    }
-    if spec.input == Input::Instanced {
-        bindings.push(vk::VertexInputBindingDescription {
-            binding: 1,
-            stride: size_of::<UnitInstance>() as u32,
-            input_rate: vk::VertexInputRate::INSTANCE,
-        });
-        attribute(2, 1, f4, 0);
-        if !positions_only {
-            attribute(3, 1, f4, 16);
+    let used =
+        |all: &'static [(u32, vk::Format, u32)], places: usize| if positions_only { &all[..places] } else { all };
+    match spec.input {
+        Input::Screen => {}
+        Input::Terrain => binding(size_of::<Vertex>(), Rate::VERTEX, used(&TERRAIN_VERTEX, 1)),
+        Input::Model => {
+            binding(size_of::<ModelVertex>(), Rate::VERTEX, used(&MODEL_VERTEX, 1));
+            binding(size_of::<ModelInstance>(), Rate::INSTANCE, used(&MODEL_INSTANCE, 3));
         }
     }
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()

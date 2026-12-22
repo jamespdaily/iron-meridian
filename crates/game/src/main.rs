@@ -3,6 +3,7 @@
 //! Usage:
 //!   iron-meridian [--seed N] [--units N] [--battle] [--no-ai] [--no-vsync] [--size WxH] [--debug-ui]
 //!   iron-meridian --screenshot out.png [--ticks N] [--battle] [--debug-ui] [--seed N] [--units N] [--size WxH]
+//!                 [--camera X,Z,DISTANCE,YAW]
 //!
 //! Controls: WASD / arrows / screen edges pan, Q/E or middle-drag rotate,
 //! mouse wheel zooms, left-click or drag selects (Shift adds), right-click
@@ -18,6 +19,8 @@
 //! start and attacking after 30 seconds, unless `--no-ai` is given.
 //! A screenshot of a match queues production and shows your base; of a
 //! battle, it attack-moves your army at the enemy and frames both armies.
+//! `--camera` frames it by hand: a ground point in metres, how far back to
+//! stand, and the turn in degrees.
 //!
 //! Build with `--features profile` to stream timings to the Tracy profiler.
 
@@ -34,10 +37,27 @@ pub struct Options {
     pub vsync: bool,
     pub screenshot: Option<PathBuf>,
     pub ticks: u64,
+    /// Where a screenshot looks from, instead of its usual framing.
+    pub camera: Option<Framing>,
     /// Start with the debug panel open.
     pub debug_ui: bool,
     /// Whether the computer plays the other army.
     pub ai: bool,
+}
+
+/// A camera position: the ground point looked at, metres back from it, and
+/// the turn in degrees.
+#[derive(Clone, Copy, Debug)]
+pub struct Framing {
+    pub focus: [f32; 2],
+    pub distance: f32,
+    pub yaw: f32,
+}
+
+fn parse_framing(v: &str) -> Result<Framing> {
+    let n = v.split(',').map(str::parse).collect::<Result<Vec<f32>, _>>()?;
+    let [x, z, distance, yaw] = n[..] else { bail!("--camera wants X,Z,DISTANCE,YAW, got {v}") };
+    Ok(Framing { focus: [x, z], distance, yaw })
 }
 
 fn parse_args() -> Result<Options> {
@@ -47,6 +67,7 @@ fn parse_args() -> Result<Options> {
         vsync: true,
         screenshot: None,
         ticks: 100,
+        camera: None,
         debug_ui: false,
         ai: true,
     };
@@ -62,6 +83,7 @@ fn parse_args() -> Result<Options> {
             "--debug-ui" => o.debug_ui = true,
             "--no-ai" => o.ai = false,
             "--screenshot" => o.screenshot = Some(value()?.into()),
+            "--camera" => o.camera = Some(parse_framing(&value()?)?),
             "--ticks" => o.ticks = value()?.parse()?,
             "--size" => {
                 let v = value()?;

@@ -4,9 +4,9 @@
 //! (lavapipe) with the validation layer on; run them locally with
 //! `cargo test -p im-render -- --ignored`.
 
-use glam::Vec3;
 use glam::camera::rh::{proj::directx, view};
-use im_render::{Renderer, SceneView, Target, UiFrame, UnitInstance, egui, mesh};
+use glam::{Affine3A, Quat, Vec3};
+use im_render::{DrawList, ModelInstance, ModelMesh, ModelVertex, Renderer, SceneView, Target, UiFrame, egui, mesh};
 
 const W: u32 = 160;
 const H: u32 = 120;
@@ -29,11 +29,34 @@ fn pixel(pixels: &[u8], x: u32, y: u32) -> [u8; 4] {
     pixels[i..i + 4].try_into().unwrap()
 }
 
+/// A one-metre cube wholly in its owner's colour.
+fn cube() -> ModelMesh {
+    let cube = mesh::cube();
+    let vertex = |v: &im_render::Vertex| ModelVertex {
+        position: v.position,
+        normal: v.normal,
+        color: [0.0, 0.0, 0.0, 1.0],
+        surface: [0.8, 0.0, 0.0, 0.0],
+        tread: -1.0,
+    };
+    ModelMesh { vertices: cube.vertices.iter().map(vertex).collect(), indices: cube.indices }
+}
+
+fn boxes(all: impl IntoIterator<Item = (Vec3, f32, [f32; 3])>) -> DrawList {
+    let mut list = DrawList::default();
+    for (centre, size, color) in all {
+        let at = Affine3A::from_scale_rotation_translation(Vec3::splat(size), Quat::IDENTITY, centre);
+        list.push(1, ModelInstance::new(at, color));
+    }
+    list
+}
+
 fn renderer() -> Renderer {
     let _ = env_logger::builder().is_test(true).try_init();
     // A flat 32 m square at height 0.
     let ground = mesh::heightfield(&vec![0.0; 17 * 17], 16, 2.0);
-    let r = Renderer::new(Target::Offscreen { size: (W, H) }, &ground).expect("a Vulkan device");
+    let r = Renderer::new(Target::Offscreen { size: (W, H) }, &ground, &[ModelMesh::default(), cube()])
+        .expect("a Vulkan device");
     if std::env::var("IM_VALIDATION").as_deref() == Ok("1") {
         assert!(r.validation_enabled(), "IM_VALIDATION=1 but the validation layer did not load");
     }
@@ -45,9 +68,9 @@ fn renderer() -> Renderer {
 fn draws_terrain_and_a_unit_with_no_validation_errors() {
     let mut r = renderer();
     let view = camera_looking_at(Vec3::new(16.0, 0.0, 16.0), Vec3::new(16.0, 14.0, 30.0));
-    let red_unit = UnitInstance { centre: [16.0, 1.5, 16.0], size: 3.0, color: [0.8, 0.05, 0.03, 1.0] };
+    let red_unit = boxes([(Vec3::new(16.0, 1.5, 16.0), 3.0, [0.8, 0.05, 0.03])]);
 
-    r.render(&view, &[red_unit], None).unwrap();
+    r.render(&view, &red_unit, None).unwrap();
     let pixels = r.read_pixels().unwrap();
     assert_eq!(pixels.len(), (W * H * 4) as usize);
 
@@ -66,13 +89,11 @@ fn draws_terrain_and_a_unit_with_no_validation_errors() {
 fn units_behind_the_camera_are_not_drawn_and_the_buffer_grows() {
     let mut r = renderer();
     let view = camera_looking_at(Vec3::new(16.0, 0.0, 16.0), Vec3::new(16.0, 14.0, 30.0));
-    r.render(&view, &[], None).unwrap();
+    r.render(&view, &DrawList::default(), None).unwrap();
     let empty = r.read_pixels().unwrap();
 
     // 5,000 units behind the camera: more than the initial instance buffer holds.
-    let hidden: Vec<UnitInstance> = (0..5_000)
-        .map(|i| UnitInstance { centre: [i as f32 * 0.01, 1.0, 200.0], size: 1.0, color: [0.0, 0.0, 1.0, 1.0] })
-        .collect();
+    let hidden = boxes((0..5_000).map(|i| (Vec3::new(i as f32 * 0.01, 1.0, 200.0), 1.0, [0.0, 0.0, 1.0])));
     r.render(&view, &hidden, None).unwrap();
     r.render(&view, &hidden, None).unwrap(); // both frames in flight grow their buffers
     assert_eq!(r.read_pixels().unwrap(), empty);
@@ -97,12 +118,12 @@ fn a_unit_shades_the_ground_away_from_the_sun_and_nowhere_else() {
         patch.map(|c| c as f32).sum::<f32>() / 27.0
     };
     // 2 m across, 5 m up: its shadow lands 5 m east, out from under it and its occlusion.
-    let unit = UnitInstance { centre: [16.0, 5.0, 16.0], size: 2.0, color: [0.2, 0.2, 0.2, 1.0] };
+    let unit = boxes([(Vec3::new(16.0, 5.0, 16.0), 2.0, [0.2; 3])]);
     let (shaded, open) = (Vec3::new(21.0, 0.0, 16.0), Vec3::new(11.0, 0.0, 16.0));
 
-    r.render(&view, &[], None).unwrap();
+    r.render(&view, &DrawList::default(), None).unwrap();
     let without = r.read_pixels().unwrap();
-    r.render(&view, &[unit], None).unwrap();
+    r.render(&view, &unit, None).unwrap();
     let with = r.read_pixels().unwrap();
     let (before, after) = (brightness(&without, shaded), brightness(&with, shaded));
     assert!(after < before * 0.8, "the shadow darkens the ground: {before} to {after}");
@@ -119,7 +140,7 @@ fn reports_gpu_time_for_each_pass_once_a_frame_has_finished() {
     assert!(r.gpu_times().is_empty());
     // Two frames in flight: the third reads back the first.
     for _ in 0..3 {
-        r.render(&view, &[], None).unwrap();
+        r.render(&view, &DrawList::default(), None).unwrap();
     }
     let names: Vec<_> = r.gpu_times().iter().map(|(name, _)| *name).collect();
     assert_eq!(names, ["shadows", "depth", "occlusion", "scene", "bloom", "tone map"]);
@@ -159,7 +180,7 @@ fn draws_the_ui_over_the_scene_across_frames() {
             textures_delta: &mut out.textures_delta,
             pixels_per_point: out.pixels_per_point,
         };
-        r.render(&view, &[], Some(ui)).unwrap();
+        r.render(&view, &DrawList::default(), Some(ui)).unwrap();
     }
     let pixels = r.read_pixels().unwrap();
     assert_eq!(pixels_at(&pixels, 10, 10), [255, 0, 255, 255], "the UI square is drawn on top");
