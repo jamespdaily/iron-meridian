@@ -9,6 +9,8 @@ pub const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 /// Light before tone mapping: 16-bit floats, so highlights keep their brightness.
 pub const HDR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 pub const OCCLUSION_FORMAT: vk::Format = vk::Format::R8_UNORM;
+/// Marks on the ground: scorch and track.
+pub const MARKS_FORMAT: vk::Format = vk::Format::R8G8_UNORM;
 /// Vulkan guarantees four samples for these formats on every GPU.
 pub const SAMPLES: vk::SampleCountFlags = vk::SampleCountFlags::TYPE_4;
 const MAX_BLOOM_LEVELS: u32 = 6;

@@ -1,5 +1,6 @@
 //! Shader interfaces and graphics pipelines.
 
+use crate::effects::{Mark, Particle};
 use crate::mesh::{ModelInstance, ModelVertex, Vertex};
 use crate::targets::DEPTH_FORMAT;
 use anyhow::Result;
@@ -20,6 +21,8 @@ const AO: &[u8] = shader!("ao");
 const AO_BLUR: &[u8] = shader!("ao_blur");
 const BLOOM_DOWN: &[u8] = shader!("bloom_down");
 const BLOOM_UP: &[u8] = shader!("bloom_up");
+const PARTICLE: &[u8] = shader!("particle");
+const MARK: &[u8] = shader!("mark");
 const TONEMAP: &[u8] = shader!("tonemap");
 
 /// Vertex inputs as (shader location, format, byte offset), those that say where things are first.
@@ -30,6 +33,8 @@ const F4: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
 const TERRAIN_VERTEX: Inputs<2> = [(0, F3, 0), (1, F3, 12)];
 const MODEL_VERTEX: Inputs<5> = [(0, F3, 0), (1, F3, 12), (2, F4, 24), (3, F4, 40), (4, F1, 56)];
 const MODEL_INSTANCE: Inputs<6> = [(5, F4, 0), (6, F4, 16), (7, F4, 32), (8, F4, 48), (9, F4, 64), (10, F1, 80)];
+const PARTICLE_INSTANCE: Inputs<4> = [(0, F4, 0), (1, F4, 16), (2, F4, 32), (3, F4, 48)];
+const MARK_INSTANCE: Inputs<2> = [(0, F4, 0), (1, F4, 16)];
 
 /// Bytes of push constants every pipeline accepts: one `vec4`.
 pub const PUSH_SIZE: u32 = 16;
@@ -89,6 +94,10 @@ enum Input {
     Terrain,
     /// A model plus one [`ModelInstance`] per copy.
     Model,
+    /// One [`Particle`] per quad.
+    Particle,
+    /// One [`Mark`] per quad.
+    Mark,
 }
 
 /// How a pipeline treats the depth buffer.
@@ -103,6 +112,17 @@ enum Depth {
     Test,
 }
 
+/// How a pipeline's colour meets what is already there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Blend {
+    Replace,
+    Add,
+    /// Covers it by its alpha, which its colour is already multiplied by.
+    Over,
+    /// Keeps the greater of the two.
+    Max,
+}
+
 struct Spec<'a> {
     spv: &'a [u8],
     vertex: &'a CStr,
@@ -111,8 +131,7 @@ struct Spec<'a> {
     input: Input,
     depth: Depth,
     samples: vk::SampleCountFlags,
-    /// Adds to what is there instead of replacing it.
-    additive: bool,
+    blend: Blend,
 }
 
 /// One mesh shader's pipelines.
@@ -123,13 +142,16 @@ pub struct Solid {
 }
 
 pub struct Pipelines {
-    /// Solid surfaces: shadow map, comparison sampler, occlusion.
+    /// Things in the world: shadow map, comparison sampler, occlusion, marks on
+    /// the ground, sampler, depth.
     pub scene: Interface,
     /// Full-screen passes: two images and a sampler.
     pub screen: Interface,
     pub terrain: Solid,
     pub models: Solid,
     pub sky: vk::Pipeline,
+    pub particles: vk::Pipeline,
+    pub marks: vk::Pipeline,
     pub ao: vk::Pipeline,
     pub ao_blur: vk::Pipeline,
     pub bloom_down: vk::Pipeline,
@@ -139,15 +161,18 @@ pub struct Pipelines {
 
 impl Pipelines {
     pub fn new(device: &ash::Device, output: vk::Format) -> Result<Pipelines> {
-        use crate::targets::{HDR_FORMAT, OCCLUSION_FORMAT, SAMPLES};
+        use crate::targets::{HDR_FORMAT, MARKS_FORMAT, OCCLUSION_FORMAT, SAMPLES};
         use vk::DescriptorType as D;
-        let scene = Interface::new(device, &[D::SAMPLED_IMAGE, D::SAMPLER, D::SAMPLED_IMAGE])?;
+        let scene = Interface::new(
+            device,
+            &[D::SAMPLED_IMAGE, D::SAMPLER, D::SAMPLED_IMAGE, D::SAMPLED_IMAGE, D::SAMPLER, D::SAMPLED_IMAGE],
+        )?;
         let screen = Interface::new(device, &[D::SAMPLED_IMAGE, D::SAMPLED_IMAGE, D::SAMPLER])?;
         let one = vk::SampleCountFlags::TYPE_1;
 
         let solid = |spv, input| -> Result<Solid> {
             let make = |vertex, color, depth, samples| {
-                create(device, scene.layout, &Spec { spv, vertex, color, input, depth, samples, additive: false })
+                create(device, scene.layout, &Spec { spv, vertex, color, input, depth, samples, blend: Blend::Replace })
             };
             Ok(Solid {
                 shadow: make(c"vs_shadow", None, Depth::WriteBiased, one)?,
@@ -155,7 +180,7 @@ impl Pipelines {
                 color: make(c"vs_main", Some(HDR_FORMAT), Depth::Test, SAMPLES)?,
             })
         };
-        let full = |spv, format, additive| {
+        let full = |spv, format, blend| {
             let spec = Spec {
                 spv,
                 vertex: c"vs_main",
@@ -163,7 +188,7 @@ impl Pipelines {
                 input: Input::Screen,
                 depth: Depth::None,
                 samples: one,
-                additive,
+                blend,
             };
             create(device, screen.layout, &spec)
         };
@@ -174,17 +199,24 @@ impl Pipelines {
             input: Input::Screen,
             depth: Depth::Test,
             samples: SAMPLES,
-            additive: false,
+            blend: Blend::Replace,
+        };
+        let flat = |spv, format, input, blend| {
+            let spec =
+                Spec { spv, vertex: c"vs_main", color: Some(format), input, depth: Depth::None, samples: one, blend };
+            create(device, scene.layout, &spec)
         };
         Ok(Pipelines {
             terrain: solid(TERRAIN, Input::Terrain)?,
             models: solid(MODEL, Input::Model)?,
             sky: create(device, scene.layout, &sky)?,
-            ao: full(AO, OCCLUSION_FORMAT, false)?,
-            ao_blur: full(AO_BLUR, OCCLUSION_FORMAT, false)?,
-            bloom_down: full(BLOOM_DOWN, HDR_FORMAT, false)?,
-            bloom_up: full(BLOOM_UP, HDR_FORMAT, true)?,
-            tonemap: full(TONEMAP, output, false)?,
+            particles: flat(PARTICLE, HDR_FORMAT, Input::Particle, Blend::Over)?,
+            marks: flat(MARK, MARKS_FORMAT, Input::Mark, Blend::Max)?,
+            ao: full(AO, OCCLUSION_FORMAT, Blend::Replace)?,
+            ao_blur: full(AO_BLUR, OCCLUSION_FORMAT, Blend::Replace)?,
+            bloom_down: full(BLOOM_DOWN, HDR_FORMAT, Blend::Replace)?,
+            bloom_up: full(BLOOM_UP, HDR_FORMAT, Blend::Add)?,
+            tonemap: full(TONEMAP, output, Blend::Replace)?,
             scene,
             screen,
         })
@@ -192,7 +224,8 @@ impl Pipelines {
 
     pub fn destroy(&self, device: &ash::Device) {
         let solids = [&self.terrain, &self.models].into_iter().flat_map(|s| [s.shadow, s.depth, s.color]);
-        let rest = [self.sky, self.ao, self.ao_blur, self.bloom_down, self.bloom_up, self.tonemap];
+        let rest =
+            [self.sky, self.particles, self.marks, self.ao, self.ao_blur, self.bloom_down, self.bloom_up, self.tonemap];
         for pipeline in solids.chain(rest) {
             // SAFETY: the caller guarantees nothing uses it any more.
             unsafe { device.destroy_pipeline(pipeline, None) };
@@ -233,6 +266,8 @@ fn create(device: &ash::Device, layout: vk::PipelineLayout, spec: &Spec) -> Resu
             binding(size_of::<ModelVertex>(), Rate::VERTEX, used(&MODEL_VERTEX, 1));
             binding(size_of::<ModelInstance>(), Rate::INSTANCE, used(&MODEL_INSTANCE, 3));
         }
+        Input::Particle => binding(size_of::<Particle>(), Rate::INSTANCE, &PARTICLE_INSTANCE),
+        Input::Mark => binding(size_of::<Mark>(), Rate::INSTANCE, &MARK_INSTANCE),
     }
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
@@ -240,9 +275,10 @@ fn create(device: &ash::Device, layout: vk::PipelineLayout, spec: &Spec) -> Resu
     let input_assembly =
         vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
     let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+    let solid = matches!(spec.input, Input::Terrain | Input::Model);
     let mut raster = vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::FILL)
-        .cull_mode(if spec.input == Input::Screen { vk::CullModeFlags::NONE } else { vk::CullModeFlags::BACK })
+        .cull_mode(if solid { vk::CullModeFlags::BACK } else { vk::CullModeFlags::NONE })
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .line_width(1.0);
     if spec.depth == Depth::WriteBiased {
@@ -256,15 +292,23 @@ fn create(device: &ash::Device, layout: vk::PipelineLayout, spec: &Spec) -> Resu
         .depth_write_enable(matches!(spec.depth, Depth::Write | Depth::WriteBiased))
         .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
     let mut target = vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA);
-    if spec.additive {
+    use vk::{BlendFactor as F, BlendOp as Op};
+    let mix = match spec.blend {
+        Blend::Replace => None,
+        Blend::Add => Some((F::ONE, F::ONE, Op::ADD)),
+        Blend::Over => Some((F::ONE, F::ONE_MINUS_SRC_ALPHA, Op::ADD)),
+        // The factors are ignored.
+        Blend::Max => Some((F::ONE, F::ONE, Op::MAX)),
+    };
+    if let Some((from, to, op)) = mix {
         target = target
             .blend_enable(true)
-            .src_color_blend_factor(vk::BlendFactor::ONE)
-            .dst_color_blend_factor(vk::BlendFactor::ONE)
-            .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
-            .alpha_blend_op(vk::BlendOp::ADD);
+            .src_color_blend_factor(from)
+            .dst_color_blend_factor(to)
+            .color_blend_op(op)
+            .src_alpha_blend_factor(from)
+            .dst_alpha_blend_factor(to)
+            .alpha_blend_op(op);
     }
     let color_formats: Vec<vk::Format> = spec.color.into_iter().collect();
     let blend_attachments = vec![target; color_formats.len()];

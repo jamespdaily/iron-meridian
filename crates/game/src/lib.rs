@@ -3,6 +3,7 @@
 pub mod camera;
 pub mod clock;
 pub mod debug_ui;
+pub mod effects;
 pub mod models;
 pub mod pose;
 pub mod scene;

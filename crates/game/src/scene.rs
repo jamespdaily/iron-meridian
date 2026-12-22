@@ -37,6 +37,12 @@ impl TerrainView {
         }
     }
 
+    /// Level ground at `height`.
+    #[cfg(test)]
+    pub(crate) fn level(height: f32, cells: u32, cell_size: f32) -> TerrainView {
+        TerrainView { heights: vec![height; ((cells + 1) * (cells + 1)) as usize], cells, cell_size }
+    }
+
     pub fn mesh(&self) -> MeshData {
         mesh::heightfield(&self.heights, self.cells, self.cell_size)
     }
@@ -95,12 +101,12 @@ impl TerrainView {
     }
 }
 
-fn owner_color(owner: PlayerId) -> [f32; 3] {
+pub(crate) fn owner_color(owner: PlayerId) -> [f32; 3] {
     OWNER_COLORS[owner as usize % OWNER_COLORS.len()]
 }
 
 /// A number that differs between things but stays the same for each.
-fn seed(e: Entity) -> f32 {
+pub(crate) fn seed(e: Entity) -> f32 {
     (e.index() as f32 * 0.618_034).fract()
 }
 
@@ -109,6 +115,11 @@ fn lean(terrain: &TerrainView, p: Vec2, reach: f32) -> Quat {
     let h = |x: f32, z: f32| terrain.height_at(p + Vec2::new(x, z));
     let normal = Vec3::new(h(-reach, 0.0) - h(reach, 0.0), 2.0 * reach, h(0.0, -reach) - h(0.0, reach));
     Quat::from_rotation_arc(Vec3::Y, normal.normalize())
+}
+
+/// Where something `size` metres across standing at `at` touches the ground, and the turn that leans it with the slope.
+pub(crate) fn footing(terrain: &TerrainView, at: Vec2, size: f32) -> (Vec3, Quat) {
+    (Vec3::new(at.x, terrain.height_at(at), at.y), lean(terrain, at, size / 2.0))
 }
 
 /// Draws every unit, blended between the previous and current tick by `alpha`
@@ -136,8 +147,7 @@ pub fn draw_units(
         let centre = Vec3::from(from).lerp(Vec3::from(unit.position), alpha);
         centres.push(centre);
         let at = Vec2::new(centre.x, centre.z);
-        let foot = Vec3::new(at.x, terrain.height_at(at), at.y);
-        let slope = lean(terrain, at, unit.size / 2.0);
+        let (foot, slope) = footing(terrain, at, unit.size);
         let mut add = |model: Model, place: Affine3A, travel: f32| {
             let mut copy = ModelInstance::new(place, owner_color(unit.owner));
             copy.team[3] = travel;
@@ -153,7 +163,13 @@ pub fn draw_units(
 }
 
 /// The parts of one unit standing at `foot` on ground that leans by `slope`.
-fn draw_unit(kind: UnitKind, foot: Vec3, slope: Quat, pose: &Pose, add: &mut impl FnMut(Model, Affine3A, f32)) {
+pub(crate) fn draw_unit(
+    kind: UnitKind,
+    foot: Vec3,
+    slope: Quat,
+    pose: &Pose,
+    add: &mut impl FnMut(Model, Affine3A, f32),
+) {
     let turn = Quat::from_rotation_y;
     let place = |rotation: Quat, offset: Vec3| Affine3A::from_rotation_translation(rotation, offset);
     match kind {
@@ -204,20 +220,27 @@ fn building_top(kind: BuildingKind, built: f32) -> f32 {
 }
 
 /// How a building stands, and how it is coloured.
-struct Standing {
-    kind: BuildingKind,
-    at: Vec3,
-    faces_east: bool,
-    built: f32,
-    team: [f32; 3],
-    tint: [f32; 4],
-    seed: f32,
+pub(crate) struct Standing {
+    pub kind: BuildingKind,
+    pub at: Vec3,
+    pub faces_east: bool,
+    pub built: f32,
+    /// Its height against the model's; rubble is nearly flat.
+    pub height: f32,
+    pub team: [f32; 3],
+    pub tint: [f32; 4],
+    pub seed: f32,
+}
+
+/// Stands a building's model at `at`, with its door towards the enemy.
+pub(crate) fn building_place(at: Vec3, faces_east: bool) -> Affine3A {
+    Affine3A::from_rotation_translation(Quat::from_rotation_y(if faces_east { FRAC_PI_2 } else { -FRAC_PI_2 }), at)
 }
 
 /// `time` in seconds moves the machinery of finished buildings.
-fn draw_building(b: &Standing, time: f32, out: &mut DrawList) {
-    let turn = Quat::from_rotation_y(if b.faces_east { FRAC_PI_2 } else { -FRAC_PI_2 });
-    let base = Affine3A::from_rotation_translation(turn, b.at - Vec3::Y * building_sink(b.kind, b.built));
+pub(crate) fn draw_building(b: &Standing, time: f32, out: &mut DrawList) {
+    let base = building_place(b.at - Vec3::Y * building_sink(b.kind, b.built), b.faces_east)
+        * Affine3A::from_scale(Vec3::new(1.0, b.height, 1.0));
     let time = if b.built >= 1.0 { time + b.seed * 10.0 } else { 0.0 };
     let mut add = |model: Model, place: Affine3A| {
         let copy = ModelInstance { tint: b.tint, seed: b.seed, ..ModelInstance::new(place, b.team) };
@@ -254,6 +277,7 @@ pub fn draw_ghost(
         at: Vec3::new(at.x, floor, at.y),
         faces_east,
         built: 1.0,
+        height: 1.0,
         team: [tint[0], tint[1], tint[2]],
         tint,
         seed: 0.0,
@@ -289,6 +313,7 @@ pub fn draw_structures(
             at: building_floor(terrain, b),
             faces_east: b.faces_east,
             built: b.built,
+            height: 1.0,
             team: owner_color(b.owner),
             tint: if selected(b.entity) { SELECTED_TINT } else { [0.0; 4] },
             seed: seed(b.entity),
@@ -409,7 +434,7 @@ mod tests {
 
     /// Level ground at y = 2.
     fn flat() -> TerrainView {
-        TerrainView { heights: vec![2.0; 33 * 33], cells: 32, cell_size: 2.0 }
+        TerrainView::level(2.0, 32, 2.0)
     }
 
     #[test]

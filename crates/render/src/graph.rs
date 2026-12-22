@@ -19,6 +19,8 @@ pub enum Usage {
     DepthResolve,
     /// Read by a fragment shader.
     Sampled,
+    /// Read by a vertex or fragment shader.
+    SampledByVertex,
     /// Read by a copy.
     TransferSrc,
     /// Handed to the presentation engine.
@@ -57,6 +59,9 @@ impl Usage {
                 L::DEPTH_ATTACHMENT_OPTIMAL,
             ),
             Usage::Sampled => (S::FRAGMENT_SHADER, A::SHADER_SAMPLED_READ, L::SHADER_READ_ONLY_OPTIMAL),
+            Usage::SampledByVertex => {
+                (S::VERTEX_SHADER | S::FRAGMENT_SHADER, A::SHADER_SAMPLED_READ, L::SHADER_READ_ONLY_OPTIMAL)
+            }
             Usage::TransferSrc => (S::COPY, A::TRANSFER_READ, L::TRANSFER_SRC_OPTIMAL),
             // The present engine waits on a semaphore, so no stage or access follows.
             Usage::Present => (S::NONE, A::NONE, L::PRESENT_SRC_KHR),
@@ -75,6 +80,8 @@ pub enum Start {
     /// Its contents are not needed. `last` is how the previous frame used it,
     /// which this frame's first use must wait for.
     Discard { last: Usage },
+    /// It still holds what the previous frame left, which used it as `last`.
+    Keep { last: Usage },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -167,10 +174,12 @@ impl FrameGraph {
             Start::Discard { last } => {
                 (ImageState { layout: vk::ImageLayout::UNDEFINED, ..last.state() }, last.writes())
             }
+            Start::Keep { last } => (last.state(), last.writes()),
         });
         current[image.0] = Some((to, usage.writes()));
-        // Read after read in the same layout needs nothing; any write, or a layout change, does.
-        let needed = from.layout != to.layout || wrote || usage.writes();
+        // Read after read in the same layout needs nothing unless a stage that has not
+        // waited for the last write joins in; any write, or a layout change, does.
+        let needed = from.layout != to.layout || wrote || usage.writes() || !from.stage.contains(to.stage);
         needed.then_some(Transition { image, from, to })
     }
 }
@@ -302,6 +311,36 @@ mod tests {
         assert!(t.from.stage.contains(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT));
         assert!(write_part(t.from.access).contains(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE));
         assert_eq!(t.to.layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    }
+
+    #[test]
+    fn a_vertex_shader_joining_in_waits_for_the_write_too() {
+        let mut g = FrameGraph::new();
+        let shadows = image(&mut g, "shadows", Usage::SampledByVertex, None);
+        g.pass("shadows", &[(shadows, Usage::DepthAttachment)]);
+        g.pass("scene", &[(shadows, Usage::Sampled)]);
+        g.pass("effects", &[(shadows, Usage::SampledByVertex)]);
+        let t = g.plan().before(2)[0];
+        assert_eq!(t.from.stage, vk::PipelineStageFlags2::FRAGMENT_SHADER, "chained behind the first reader");
+        assert!(t.to.stage.contains(vk::PipelineStageFlags2::VERTEX_SHADER));
+        assert_eq!(t.from.layout, t.to.layout);
+    }
+
+    #[test]
+    fn kept_images_keep_their_contents() {
+        let mut g = FrameGraph::new();
+        let start = Start::Keep { last: Usage::Sampled };
+        let marks = g.import("marks", vk::Image::from_raw(1), vk::ImageAspectFlags::COLOR, start, None);
+        g.pass("marks", &[(marks, Usage::ColorAttachment)]);
+        g.pass("scene", &[(marks, Usage::Sampled)]);
+        let plan = g.plan();
+        assert_eq!(plan.before(0)[0].from.layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, "not UNDEFINED");
+        assert_eq!(plan.before(1).len(), 1);
+
+        let mut g = FrameGraph::new();
+        let marks = g.import("marks", vk::Image::from_raw(1), vk::ImageAspectFlags::COLOR, start, None);
+        g.pass("scene", &[(marks, Usage::Sampled)]);
+        assert!(g.plan().before(0).is_empty(), "read last frame and this one: nothing to wait for");
     }
 
     #[test]

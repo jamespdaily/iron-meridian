@@ -7,6 +7,10 @@
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
 @group(0) @binding(3) var ambient_occlusion: texture_2d<f32>;
 
+// Scorches (red) and vehicle tracks (green), over the whole map.
+@group(0) @binding(4) var ground_marks: texture_2d<f32>;
+@group(0) @binding(5) var linear_sampler: sampler;
+
 struct Surface {
     // Linear RGB; for metals, the colour they reflect.
     albedo: vec3<f32>,
@@ -52,8 +56,26 @@ fn cloud_light(world: vec3<f32>) -> f32 {
     return mix(1.0, 0.35, smoothstep(0.5, 0.68, cover));
 }
 
+// How much of a point light is left `d2` metres (squared) away: the inverse
+// square, brought smoothly to nothing at its radius.
+fn light_falloff(d2: f32, radius: f32) -> f32 {
+    let x = d2 / (radius * radius);
+    let window = clamp(1.0 - x * x, 0.0, 1.0);
+    return window * window / (d2 + 1.0);
+}
+
+// Light from every point light at `world`, whichever way it comes.
+fn light_around(world: vec3<f32>) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    for (var i = 0; i < i32(frame.sun_dir.w); i++) {
+        let to = frame.lights[i].position - world;
+        sum += frame.lights[i].color * light_falloff(dot(to, to), frame.lights[i].radius);
+    }
+    return sum;
+}
+
 fn fresnel(f0: vec3<f32>, cos_theta: f32) -> vec3<f32> {
-    return f0 + (1.0 - f0) * pow(1.0 - cos_theta, 5.0);
+    return f0 + (1.0 - f0) * pow(max(1.0 - cos_theta, 0.0), 5.0);
 }
 
 // Light leaving `s` towards the camera. `pixel` is the fragment's position on screen.
@@ -81,6 +103,15 @@ fn light(s: Surface, world: vec3<f32>, geometric_normal: vec3<f32>, pixel: vec4<
         let reflected = diffuse / PI * (1.0 - f) + distribution * visibility * f;
         let reaching = sun_visibility(world, geometric_normal) * cloud_light(world);
         color += reflected * SUN_COLOR * (SUN_STRENGTH * n_l * reaching);
+    }
+
+    // Fires and gun flashes. A rough highlight is near enough for something so brief.
+    for (var i = 0; i < i32(frame.sun_dir.w); i++) {
+        let to = frame.lights[i].position - world;
+        let d2 = dot(to, to);
+        let facing = max(dot(s.normal, to) / sqrt(d2 + 1e-4), 0.0);
+        let strength = facing * light_falloff(d2, frame.lights[i].radius);
+        color += (diffuse / PI + f0 * 0.2) * frame.lights[i].color * strength;
     }
 
     // The sky: diffuse from the hemisphere the surface faces, and a blurred reflection.

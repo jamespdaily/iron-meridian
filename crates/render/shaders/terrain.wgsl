@@ -58,6 +58,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     albedo = mix(albedo, rock, steep);
     roughness = mix(roughness, 0.8, steep);
 
+    // What the war has done to it: soot, and earth churned up by tracks.
+    let marks = textureSampleLevel(ground_marks, linear_sampler, p * frame.map.x, 0.0).rg;
+    let churned = clamp(marks.g * (0.6 + 0.8 * grain), 0.0, 1.0) * (1.0 - steep);
+    albedo = mix(albedo, earth * 0.55, churned * 0.85);
+    let burnt = smoothstep(0.08, 0.75, marks.r * (0.55 + 0.9 * grain));
+    albedo = mix(albedo, vec3<f32>(0.012, 0.0105, 0.0095), burnt * 0.92);
+
     // Tilt the normal by the slope of the bumps, measured a pixel or so apart.
     let e = max(footprint, 0.04);
     let here = ground_height(p, footprint);
@@ -65,8 +72,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         ground_height(p + vec2<f32>(e, 0.0), footprint) - here,
         ground_height(p + vec2<f32>(0.0, e), footprint) - here,
     ) / e;
+    // Tracks press ruts into the ground.
+    let rut = vec2<f32>(
+        textureSampleLevel(ground_marks, linear_sampler, (p + vec2<f32>(0.14, 0.0)) * frame.map.x, 0.0).g - marks.g,
+        textureSampleLevel(ground_marks, linear_sampler, (p + vec2<f32>(0.0, 0.14)) * frame.map.x, 0.0).g - marks.g,
+    ) * -0.55;
     let rock_slope = vec3<f32>(crack - 0.5, (bed - 0.5) * 1.6, 0.5 - crack) * 0.7;
-    let bumped = normalize(n - vec3<f32>(slope.x, 0.0, slope.y) * (1.0 - steep) + rock_slope * steep);
+    let bumped = normalize(n - vec3<f32>(slope.x + rut.x, 0.0, slope.y + rut.y) * (1.0 - steep) + rock_slope * steep);
 
     let surface = Surface(albedo, bumped, roughness, 0.0, vec3<f32>(0.0));
     return vec4<f32>(light(surface, in.world, n, in.clip), 1.0);

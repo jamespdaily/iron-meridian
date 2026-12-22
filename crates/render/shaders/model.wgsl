@@ -122,8 +122,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     albedo = mix(albedo, in.tint.rgb, in.tint.a);
     let v = normalize(frame.camera_pos.xyz - in.world);
-    let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0);
-    let emissive = in.color * in.surface.z + in.tint.rgb * in.tint.a * (0.25 + rim);
+    let rim = pow(clamp(1.0 - dot(n, v), 0.0, 1.0), 3.0);
+    // Soot puts lamps and windows out.
+    let emissive = in.color * in.surface.z * max(1.0 - 1.25 * in.tint.a, 0.0) + in.tint.rgb * in.tint.a * (0.25 + rim);
     let surface = Surface(albedo, n, roughness, metallic, emissive);
     return vec4<f32>(light(surface, in.world, n, in.clip), 1.0);
 }
