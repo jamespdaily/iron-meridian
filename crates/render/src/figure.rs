@@ -120,6 +120,7 @@ pub(crate) struct FigureBatch {
 
 /// Sorts what there is to draw into one draw for each version in use.
 /// `details` is how many each figure has, and `pixels` how many a metre covers at a point.
+/// A figure drawn bigger than it was built needs more detail to match.
 pub(crate) fn batches(
     list: &FigureList,
     details: &[usize],
@@ -127,10 +128,12 @@ pub(crate) fn batches(
 ) -> (Vec<FigureInstance>, Vec<FigureBatch>) {
     let mut instances = Vec::with_capacity(list.len());
     let mut batches = Vec::new();
+    let size = |first_bone: u32| Vec3::from(list.bones[first_bone as usize].map(|row| row[0])).length();
+    let wants = |c: &FigureCopy, first_bone: u32| pixels(c.position) * size(first_bone);
     for (figure, copies) in list.copies.iter().enumerate() {
         for wanted in 0..details[figure] {
             let first = instances.len() as u32;
-            instances.extend(copies.iter().filter(|(c, _)| detail(pixels(c.position), details[figure]) == wanted).map(
+            instances.extend(copies.iter().filter(|(c, b)| detail(wants(c, *b), details[figure]) == wanted).map(
                 |&(c, first_bone)| FigureInstance {
                     team: [c.team[0], c.team[1], c.team[2], c.links.rem_euclid(1.0)],
                     first_bone,
@@ -168,6 +171,14 @@ mod tests {
         let order: Vec<_> = instances.iter().map(|i| (i.seed, i.first_bone)).collect();
         assert_eq!(order, [(10.0, 3), (11.0, 9), (60.0, 6), (900.0, 0)], "each keeps its own bones");
         assert_eq!(instances[0].team[3], 0.75, "a track running backwards still slides forward to the next link");
+    }
+
+    #[test]
+    fn a_giant_far_off_is_drawn_as_finely_as_it_looks() {
+        let mut list = FigureList::default();
+        list.push(0, copy(400.0, 0.0), &[Affine3A::from_scale(Vec3::splat(20.0))]);
+        let (_, batches) = batches(&list, &[3], |p| 1500.0 / p.x);
+        assert_eq!(batches[0].detail, 0);
     }
 
     #[test]

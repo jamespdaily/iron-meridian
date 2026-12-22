@@ -3,7 +3,7 @@
 use crate::effects::{Light, Mark, Particle};
 use crate::figure::{FigureCopy, FigureList};
 use bytemuck::{Pod, Zeroable};
-use glam::{Affine3A, Mat4, Vec3};
+use glam::{Affine3A, Mat4, Vec2, Vec3};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -17,6 +17,15 @@ pub struct Vertex {
 pub struct MeshData {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
+}
+
+impl MeshData {
+    /// Adds another mesh to this one.
+    pub fn append(&mut self, other: &MeshData) {
+        let first = self.vertices.len() as u32;
+        self.vertices.extend_from_slice(&other.vertices);
+        self.indices.extend(other.indices.iter().map(|i| i + first));
+    }
 }
 
 /// One corner of a model. Matches the model shader's vertex inputs.
@@ -159,6 +168,28 @@ pub fn heightfield(heights: &[f32], cells: u32, cell_size: f32) -> MeshData {
         }
     }
     MeshData { vertices, indices }
+}
+
+/// Ground of height `height` at (x, z) on a grid whose lines lie at `lines` along both axes,
+/// leaving out squares where `keep(i, j)` says no.
+pub fn ground(lines: &[f32], height: impl Fn(Vec2) -> f32, keep: impl Fn(usize, usize) -> bool) -> MeshData {
+    let side = lines.len();
+    let grid = |(i, j): (usize, usize)| Vec2::new(lines[i], lines[j]);
+    let vertices = (0..side * side).map(|k| {
+        let p = grid((k % side, k / side));
+        let slope = |by: Vec2| (height(p + by) - height(p - by)) / 2.0;
+        Vertex {
+            position: [p.x, height(p), p.y],
+            normal: Vec3::new(-slope(Vec2::X), 1.0, -slope(Vec2::Y)).normalize().to_array(),
+        }
+    });
+    let mut indices = Vec::new();
+    for (j, i) in (0..side - 1).flat_map(|j| (0..side - 1).map(move |i| (j, i))).filter(|(j, i)| keep(*i, *j)) {
+        let a = (j * side + i) as u32;
+        let (b, c, d) = (a + 1, a + side as u32, a + side as u32 + 1);
+        indices.extend_from_slice(&[a, c, b, b, c, d]);
+    }
+    MeshData { vertices: vertices.collect(), indices }
 }
 
 /// A unit cube centred on the origin with flat-shaded faces.

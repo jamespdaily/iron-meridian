@@ -8,7 +8,7 @@ use bytemuck::Zeroable;
 use glam::camera::rh::{proj::directx, view};
 use glam::{Affine3A, Mat4, Quat, Vec3, vec2};
 use im_render::{
-    DrawList, EguiFrame, Figure, FigureCopy, FigureMesh, FigureVertex, Ground, GroundMaterial, Light, Mark,
+    DrawList, EguiFrame, Figure, FigureCopy, FigureMesh, FigureVertex, Ground, GroundMaterial, Light, Mark, MeshData,
     ModelInstance, ModelMesh, ModelVertex, Particle, Renderer, SceneView, Target, Texture, UiFrame, egui, mesh,
 };
 use im_ui::{Art, Brush, Canvas, Color};
@@ -69,6 +69,7 @@ fn renderer_with(figures: &[Figure]) -> Renderer {
     let r = Renderer::new(
         Target::Offscreen { size: (W, H) },
         &ground,
+        &MeshData::default(),
         &materials,
         &[ModelMesh::default(), cube()],
         figures,

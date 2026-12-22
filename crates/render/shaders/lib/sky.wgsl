@@ -26,7 +26,9 @@ fn apply_haze(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     let falloff = 0.035;
     let rise = ray.y * falloff;
     let mean = select((1.0 - exp(-rise)) / rise, 1.0, abs(rise) < 1e-3);
-    let depth = frame.camera_pos.w * dist * exp(-(frame.camera_pos.y - 6.0) * falloff) * mean;
+    let low = frame.camera_pos.w * dist * exp(-(frame.camera_pos.y - 6.0) * falloff) * mean;
+    // Far off, the air alone pales everything, however high: that is what makes a giant look its size.
+    let depth = low + max(dist - 250.0, 0.0) * 0.0013;
     // Looking down, the haze still glows like the horizon does.
     let flat_dir = normalize(vec3<f32>(dir.x, 0.04, dir.z));
     return mix(sky_radiance(flat_dir) * HAZE, color, exp(-depth));

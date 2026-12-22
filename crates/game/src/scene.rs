@@ -26,21 +26,31 @@ pub struct TerrainView {
     heights: Vec<f32>,
     cells: u32,
     cell_size: f32,
+    shelf: f32,
 }
 
 impl TerrainView {
     pub fn new(terrain: &Terrain) -> TerrainView {
-        TerrainView {
-            heights: terrain.heights().iter().map(|h| h.to_f32()).collect(),
-            cells: terrain.cells(),
-            cell_size: terrain.cell_size().to_f32(),
-        }
+        let heights = terrain.heights().iter().map(|h| h.to_f32()).collect();
+        TerrainView::of(heights, terrain.cells(), terrain.cell_size().to_f32())
+    }
+
+    fn of(heights: Vec<f32>, cells: u32, cell_size: f32) -> TerrainView {
+        let mut sorted = heights.clone();
+        let at = sorted.len() * 3 / 4;
+        let shelf = *sorted.select_nth_unstable_by(at, f32::total_cmp).1;
+        TerrainView { heights, cells, cell_size, shelf }
+    }
+
+    /// A height that three quarters of the map lies below.
+    pub fn shelf(&self) -> f32 {
+        self.shelf
     }
 
     /// Level ground at `height`.
     #[cfg(test)]
     pub(crate) fn level(height: f32, cells: u32, cell_size: f32) -> TerrainView {
-        TerrainView { heights: vec![height; ((cells + 1) * (cells + 1)) as usize], cells, cell_size }
+        TerrainView::of(vec![height; ((cells + 1) * (cells + 1)) as usize], cells, cell_size)
     }
 
     /// Ground that climbs `rise` metres for each metre along x and z.
@@ -48,11 +58,21 @@ impl TerrainView {
     pub(crate) fn sloping(rise: Vec2, cells: u32, cell_size: f32) -> TerrainView {
         let height = |i: u32, j: u32| rise.dot(Vec2::new(i as f32, j as f32) * cell_size);
         let heights = (0..=cells).flat_map(|j| (0..=cells).map(move |i| height(i, j))).collect();
-        TerrainView { heights, cells, cell_size }
+        TerrainView::of(heights, cells, cell_size)
     }
 
     pub fn mesh(&self) -> MeshData {
         mesh::heightfield(&self.heights, self.cells, self.cell_size)
+    }
+
+    /// Squares along a side.
+    pub fn cells(&self) -> u32 {
+        self.cells
+    }
+
+    /// Metres along a square.
+    pub fn cell_size(&self) -> f32 {
+        self.cell_size
     }
 
     pub fn size(&self) -> f32 {

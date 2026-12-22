@@ -1,7 +1,8 @@
 //! The RTS camera: orbits a focus point on the ground.
 //!
-//! Zooming in lowers the camera angle for a closer, more cinematic view;
-//! zooming out raises it towards top-down for overview.
+//! Zooming in lowers the camera angle for a closer, more cinematic view, and
+//! the last of it brings up the horizon; zooming out raises it towards top-down
+//! for overview.
 
 use glam::camera::rh::{proj::directx, view};
 use glam::{Mat4, Vec2, Vec3};
@@ -10,6 +11,13 @@ pub const MIN_DISTANCE: f32 = 20.0;
 pub const MAX_DISTANCE: f32 = 420.0;
 const PITCH_NEAR: f32 = 35.0;
 const PITCH_FAR: f32 = 62.0;
+/// How much lower still the angle is at the closest, and the distance it starts from.
+const DIP: f32 = 24.0;
+const DIP_FROM: f32 = 75.0;
+/// How far shadows are drawn when the ground on screen runs to the horizon, metres.
+const SHADOW_REACH: f32 = 320.0;
+/// The least height the eye keeps over the ground below it, metres.
+const EYE_CLEARANCE: f32 = 2.5;
 const FOV_Y_DEGREES: f32 = 45.0;
 const NEAR_PLANE: f32 = 0.5;
 /// Pan speed as a fraction of the camera distance per second.
@@ -22,6 +30,8 @@ pub struct RtsCamera {
     pub focus: Vec2,
     /// Height of the ground at `focus`.
     pub focus_height: f32,
+    /// Height of the ground under the eye, which stays above it.
+    pub eye_ground: f32,
     /// Rotation about the vertical axis, radians. 0 looks towards -z (north).
     pub yaw: f32,
     pub distance: f32,
@@ -31,13 +41,22 @@ pub struct RtsCamera {
 
 impl RtsCamera {
     pub fn new(bounds: (Vec2, Vec2)) -> RtsCamera {
-        RtsCamera { focus: (bounds.0 + bounds.1) / 2.0, focus_height: 0.0, yaw: 0.0, distance: 140.0, bounds }
+        RtsCamera {
+            focus: (bounds.0 + bounds.1) / 2.0,
+            focus_height: 0.0,
+            eye_ground: f32::MIN,
+            yaw: 0.0,
+            distance: 140.0,
+            bounds,
+        }
     }
 
     /// Camera pitch below the horizon, radians, from the zoom level.
     pub fn pitch(&self) -> f32 {
         let t = (self.distance - MIN_DISTANCE) / (MAX_DISTANCE - MIN_DISTANCE);
-        (PITCH_NEAR + (PITCH_FAR - PITCH_NEAR) * t.clamp(0.0, 1.0)).to_radians()
+        let close = ((DIP_FROM - self.distance) / (DIP_FROM - MIN_DISTANCE)).clamp(0.0, 1.0);
+        let dip = DIP * close * close * (3.0 - 2.0 * close);
+        (PITCH_NEAR + (PITCH_FAR - PITCH_NEAR) * t.clamp(0.0, 1.0) - dip).to_radians()
     }
 
     /// Unit vector, on the ground, the camera faces.
@@ -57,7 +76,15 @@ impl RtsCamera {
     pub fn eye(&self) -> Vec3 {
         let pitch = self.pitch();
         let back = -self.forward() * pitch.cos() * self.distance;
-        self.target() + Vec3::new(back.x, pitch.sin() * self.distance, back.y)
+        let eye = self.target() + Vec3::new(back.x, pitch.sin() * self.distance, back.y);
+        eye.with_y(eye.y.max(self.eye_ground + EYE_CLEARANCE))
+    }
+
+    /// Settles the camera on ground whose height at (x, z) is `height`.
+    pub fn stand_on(&mut self, height: impl Fn(Vec2) -> f32) {
+        self.focus_height = height(self.focus);
+        let eye = self.eye();
+        self.eye_ground = height(Vec2::new(eye.x, eye.z));
     }
 
     /// Moves the focus by `input` (x: right, y: forward, each in -1..=1) over `dt` seconds.
@@ -78,10 +105,12 @@ impl RtsCamera {
 
     /// The nearest and furthest the ground on screen can be, metres. Generous
     /// at both ends, because hills rise above the focus and valleys fall below.
+    /// Ground near the horizon goes without.
     pub fn shadow_range(&self) -> (f32, f32) {
         let half_fov = (FOV_Y_DEGREES / 2.0).to_radians();
         let height = self.pitch().sin() * self.distance;
-        (height * 0.6, height / (self.pitch() - half_fov).sin() * 1.15)
+        let slant = (self.pitch() - half_fov).sin().max(height / SHADOW_REACH);
+        (height * 0.6, height / slant * 1.15)
     }
 
     /// Projection × view with reverse-Z depth and y-up clip space.
@@ -161,6 +190,40 @@ mod tests {
     }
 
     #[test]
+    fn the_horizon_shows_from_close_up_only() {
+        let mut c = camera();
+        let top = |c: &RtsCamera| c.ray(Vec2::Y, 16.0 / 9.0).1.y;
+        c.distance = MIN_DISTANCE;
+        assert!(top(&c) > 0.05, "sky above the horizon");
+        c.distance = 100.0;
+        assert!(top(&c) < 0.0, "only ground");
+    }
+
+    #[test]
+    fn zooming_in_always_lowers_the_angle() {
+        let mut c = camera();
+        let mut last = f32::MAX;
+        for distance in (MIN_DISTANCE as u32..=MAX_DISTANCE as u32).rev() {
+            c.distance = distance as f32;
+            assert!(c.pitch() < last, "at {distance} m");
+            last = c.pitch();
+        }
+    }
+
+    #[test]
+    fn the_eye_stays_out_of_a_hillside() {
+        let mut c = camera();
+        c.distance = MIN_DISTANCE;
+        // The ground climbs steeply behind the camera.
+        let hill = |p: Vec2| (p.y - c.focus.y).max(0.0) * 2.0;
+        let mut on_hill = c;
+        on_hill.stand_on(hill);
+        let eye = on_hill.eye();
+        assert!(eye.y > hill(Vec2::new(eye.x, eye.z)) + 2.0, "{eye}");
+        assert!(eye.y > c.eye().y);
+    }
+
+    #[test]
     fn centre_of_screen_ray_points_at_the_focus() {
         let c = camera();
         let (origin, dir) = c.ray(Vec2::ZERO, 16.0 / 9.0);
@@ -199,6 +262,7 @@ mod tests {
             for y in [-1.0, 1.0] {
                 let (origin, dir) = c.ray(Vec2::new(0.0, y), 16.0 / 9.0);
                 let to_ground = (origin.y - c.focus_height) / -dir.y;
+                let to_ground = if to_ground > 0.0 { to_ground.min(SHADOW_REACH) } else { SHADOW_REACH };
                 assert!(near < to_ground && to_ground < far, "{to_ground} m, not within {near}..{far}");
             }
         }
