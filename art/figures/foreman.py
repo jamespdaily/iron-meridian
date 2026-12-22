@@ -8,6 +8,8 @@ from kit import *
 
 #: Metres in the game for each metre here.
 SCALE = 0.72
+#: How many texels its textures are across.
+TEXTURE = 2048
 FONT = "../../data/ui/fonts/dela.ttf"
 
 

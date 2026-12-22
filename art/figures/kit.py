@@ -71,6 +71,16 @@ def small():
         _small.pop()
 
 
+@contextmanager
+def hang(name):
+    """Hangs what is inside on a bone that is already there."""
+    _bone.append(name)
+    try:
+        yield
+    finally:
+        _bone.pop()
+
+
 def point(name, x=0, y=0, z=0):
     POINTS[name] = (_bone[-1], _places[-1] @ Vector((x, y, z)))
 
@@ -241,6 +251,55 @@ def pipe(points, radius, material, sides=8, smooth=3, squash=1.0):
         bm.faces.new(rings[-1])
 
     return place(shape(build), material, 0, 0, 50)
+
+
+def skin(capsules, material, bones, keep=0.25, grain=0.014):
+    """One soft body fused from `capsules`, each (point, radius, point, radius).
+
+    It bends with `bones`, each (name, from, to, radius), or stays stiff on the
+    current bone if there are none. `keep` is the share of its triangles kept."""
+
+    def build(bm):
+        for a, r, b, s in capsules:
+            a, b = Vector(a), Vector(b)
+            for p, size in ((a, r), (b, s)):
+                bmesh.ops.create_icosphere(bm, subdivisions=3, radius=size, matrix=Matrix.Translation(p))
+            turn = (b - a).to_track_quat("Z", "Y").to_matrix().to_4x4()
+            middle = Matrix.Translation((a + b) / 2) @ turn
+            bmesh.ops.create_cone(bm, cap_ends=True, segments=24, radius1=r, radius2=s, depth=(b - a).length, matrix=middle)
+
+    obj = place(shape(build), material, 0, 0, 0)
+    bends(obj, bones)
+    fuse = obj.modifiers.new("fuse", "REMESH")
+    fuse.mode, fuse.voxel_size, fuse.use_smooth_shade = "VOXEL", grain, True
+    soften = obj.modifiers.new("soften", "SMOOTH")
+    soften.iterations, soften.factor = 7, 0.5
+    fewer = obj.modifiers.new("fewer", "DECIMATE")
+    fewer.ratio = keep
+    return obj
+
+
+def bends(obj, bones):
+    """Makes `obj` bend with `bones`, each (name, from, to, radius)."""
+    if bones:
+        spot = lambda p: "|".join(str(c) for c in _places[-1] @ Vector(p))
+        obj["skin"] = [f"{name}|{spot(a)}|{spot(b)}|{r}" for name, a, b, r in bones]
+
+
+def cloth(row, count, rows, material, bones, thick=0.012):
+    """A sheet through the points `row(j)` gives, `count` across, for `rows` rows down."""
+
+    def build(bm):
+        grid = [[bm.verts.new(p) for p in row(j)] for j in range(rows)]
+        for a, b in zip(grid, grid[1:]):
+            for i in range(count - 1):
+                bm.faces.new((a[i], b[i], b[i + 1], a[i + 1]))
+
+    obj = place(shape(build), material, 0, 0, 0)
+    bends(obj, bones)
+    hem = obj.modifiers.new("hem", "SOLIDIFY")
+    hem.thickness, hem.offset = thick, 0.0
+    return obj
 
 
 def weld(points, radius, material="weld"):

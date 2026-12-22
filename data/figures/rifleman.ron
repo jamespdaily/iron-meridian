@@ -1,0 +1,38 @@
+// Written by art/figures/bake.py; edit the figure's script instead.
+(
+    bones: [
+        (name: "root", parent: None, at: (0.0, 0.0, 0.0), roll: None),
+        (name: "pelvis", parent: Some(0), at: (0.0000, 0.9400, 0.0000), roll: None),
+        (name: "front.l", parent: Some(1), at: (0.0850, 0.9300, 0.1550), roll: None),
+        (name: "back.l", parent: Some(1), at: (0.0850, 0.9300, -0.1550), roll: None),
+        (name: "front.r", parent: Some(1), at: (-0.0850, 0.9300, 0.1550), roll: None),
+        (name: "back.r", parent: Some(1), at: (-0.0850, 0.9300, -0.1550), roll: None),
+        (name: "chest", parent: Some(1), at: (0.0000, 1.0600, 0.0000), roll: None),
+        (name: "head", parent: Some(6), at: (0.0000, 1.4600, 0.0100), roll: None),
+        (name: "arm.l", parent: Some(6), at: (0.2150, 1.3850, 0.0000), roll: None),
+        (name: "fore.l", parent: Some(8), at: (0.3750, 1.1550, 0.0500), roll: None),
+        (name: "hand.l", parent: Some(9), at: (0.4200, 1.0100, 0.2500), roll: None),
+        (name: "thigh.l", parent: Some(1), at: (0.1050, 0.9000, 0.0000), roll: None),
+        (name: "shin.l", parent: Some(11), at: (0.1150, 0.4900, 0.0150), roll: None),
+        (name: "foot.l", parent: Some(12), at: (0.1200, 0.1000, 0.0000), roll: None),
+        (name: "arm.r", parent: Some(6), at: (-0.2150, 1.3850, 0.0000), roll: None),
+        (name: "fore.r", parent: Some(14), at: (-0.3750, 1.1550, 0.0500), roll: None),
+        (name: "hand.r", parent: Some(15), at: (-0.4200, 1.0100, 0.2500), roll: None),
+        (name: "thigh.r", parent: Some(1), at: (-0.1050, 0.9000, 0.0000), roll: None),
+        (name: "shin.r", parent: Some(17), at: (-0.1150, 0.4900, 0.0150), roll: None),
+        (name: "foot.r", parent: Some(18), at: (-0.1200, 0.1000, 0.0000), roll: None),
+        (name: "gun", parent: Some(0), at: (0.0000, 1.2000, 1.1000), roll: None),
+    ],
+    details: [
+        (vertices: 17533, indices: 53649),
+        (vertices: 7560, indices: 19911),
+        (vertices: 3137, indices: 5820),
+    ],
+    points: {
+        "grip": (bone: 20, at: (0.0000, 1.1700, 1.0150)),
+        "fore": (bone: 20, at: (0.0000, 1.1900, 1.4600)),
+        "butt": (bone: 20, at: (0.0000, 1.1700, 0.6500)),
+        "muzzle": (bone: 20, at: (0.0000, 1.2660, 2.1600)),
+    },
+    link: None,
+)

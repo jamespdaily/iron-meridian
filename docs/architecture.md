@@ -217,7 +217,7 @@ MSAA rather than TAA: it needs no motion vectors and never smears small moving u
 **4b, models.** Units and buildings are built in code from a small kit of bevelled plates, turned shapes, tracks and rods (`crates/game/src/models`). That keeps the whole look in one language, reviewable in a diff, with no import pipeline yet. The renderer takes any mesh, so sculpted or generated ones can replace these one at a time.
 
 - **Materials** are per vertex (colour, roughness, metal, glow, edge wear), with no textures. The shader adds dirt, streaks and chipped paint from noise in the model's own space, offset per copy so no two match. The owner's colour is mixed in by a per-vertex amount.
-- **Drawing** is one instanced draw per model, shared by the shadow, depth and scene passes. A soldier is three models (body and two legs), so nothing needs a skeleton. There are no distance levels yet: the budget is 6,000 triangles a part, checked by a test.
+- **Drawing** is one instanced draw per model, shared by the shadow, depth and scene passes. There are no distance levels yet: the budget is 6,000 triangles a part, checked by a test.
 - **Pose** is worked out on the client (`pose.rs`) from how units move and what they shoot: heading, turret aim, recoil, stride. The simulation has no headings, and nothing here feeds back into it.
 - **Buildings** stand on the highest ground under them, on deep foundations, so a slope never swallows one. Clicks test against the same height.
 
@@ -250,13 +250,15 @@ Two passes join the list in 4a: ground marks first, only when there are new ones
 
 While a menu is up the world behind it is still drawn, though nothing shows. There is no settings screen yet.
 
-**Figures.** Finished units replace the models of 4b one at a time, the Foreman tank first. Each is a script in `art/figures` that builds it in Blender with every bolt modelled, then bakes that onto a lighter mesh with textures. The results are kept in `data/figures`, so building the game needs no Blender.
+**Figures.** Finished units replace the models of 4b one at a time: so far the Foreman tank and the Line Shift rifleman. Each is a script in `art/figures` that builds it in Blender with every bolt modelled, then bakes that onto a lighter mesh with textures. The results are kept in `data/figures`, so building the game needs no Blender.
 
 - **Bones** move the parts (`figure.rs` in the game). Wheels turn as far as the tank has travelled, the turret and gun follow the pose, and spots such as the muzzle are named in the figure's file rather than typed into the code.
+- **Skin** covers the parts that bend. A corner of the mesh follows up to four bones, shared out by how near it is to each. Hard parts such as helmets and packs follow one.
+- **Men move by rule, not by recording** (`soldier.rs`). Each boot is put where it lands and stays there while he runs over it, the hands are put on the rifle, and knees and elbows are worked out from those. So any mix of running, aiming, kneeling and falling works with no clips to blend. His coat has a front and back tail on each side, which the legs push aside. A third of the men kneel to fire, and the dead lie along the slope they fall on.
 - **Tracks** are one link drawn 68 times a side. Every corner knows the way to the same corner of the next link, and the shader slides it along by how far the tank has gone.
 - **Three versions** of each mesh are switched by how many pixels a metre covers. All copies of one version are a single draw, shared by the shadow, depth and scene passes.
 - **The owner's colour** is painted in under the dirt and wear, so a red tank is as muddy as a green one.
-- Textures are not block-compressed yet: a figure's three take about 64 MB of video memory. The cooker in section 9 is where that belongs.
+- Textures are not block-compressed yet: the tank's three take about 64 MB of video memory, the rifleman's 16. The cooker in section 9 is where that belongs.
 
 ## 16. Open technical questions
 

@@ -15,7 +15,7 @@ import numpy as np
 from PIL import Image
 
 import kit
-from mathutils import Vector
+from mathutils import Euler, Matrix, Vector
 
 ART = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../data/ui/art")
 #: Ink, owner's drab, paper.
@@ -23,12 +23,24 @@ INKS = ("#17160f", "#6f7440", "#efe6cc")
 #: The biggest a card may be, and how far apart its dots are, in pixels.
 SIZE, CELL = (400, 380), 9.0
 #: Where the camera stands and what it looks at, in the figure script's metres.
-VIEWS = {"foreman": ((9.0, 6.0, 4.6), (0.35, 0.0, 1.35))}
+VIEWS = {
+    "foreman": ((9.0, 6.0, 4.6), (0.35, 0.0, 1.35)),
+    "rifleman": ((1.85, 0.85, 1.72), (0.03, -0.02, 1.50)),
+}
+#: Where to put a bone that is built apart from the rest: its place, and its turn about x, y and z.
+HELD = {"rifleman": ("gun", (0.17, -0.25, 0.72), (0.0, -1.42, 0.5))}
 
 
 def photograph(name, path):
     kit.reset()
     importlib.import_module(name).build()
+    if name in HELD:
+        bone, to, turn = HELD[name]
+        built = next(at for b, _, at, _ in kit.BONES if b == bone)
+        move = Matrix.Translation(to) @ Euler(turn).to_matrix().to_4x4() @ Matrix.Translation(-built)
+        for o in bpy.data.objects:
+            if o.get("bone") == bone:
+                o.matrix_world = move @ o.matrix_world
     kit.show("preview")
     scene = bpy.context.scene
     world = scene.world = bpy.data.worlds.new("sky")

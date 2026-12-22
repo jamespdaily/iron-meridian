@@ -4,7 +4,7 @@
 
 mod particles;
 
-use crate::models::{self, Figure, SOLDIER_MUZZLE, TRUCK_EXHAUST};
+use crate::models::{self, TRUCK_EXHAUST};
 use crate::pose::{Pose, Poses};
 use crate::scene::{self, Look, Standing, TerrainView, building_floor};
 use glam::{Affine3A, Quat, Vec2, Vec3};
@@ -74,6 +74,29 @@ fn footing(terrain: &TerrainView, u: &UnitView, heading: f32) -> Affine3A {
     Affine3A::from_rotation_translation(slope * Quat::from_rotation_y(heading), foot)
 }
 
+/// What is left of a unit `age` seconds after it died at `foot`: a man goes over
+/// on his back or his face and lies along the ground, and a vehicle stays put
+/// and burns.
+fn remains(w: &Wreck, age: f32, foot: Vec3, terrain: &TerrainView) -> Look {
+    let look = Look::of(&w.unit);
+    if w.unit.kind != UnitKind::Rifleman {
+        return Look { tint: CHARRED, ..look };
+    }
+    let limp = (age / 0.45).min(1.0);
+    // His pack props him up when he lands on it.
+    let (way, lift) = if w.unit.entity.index().is_multiple_of(2) { (1.0, 0.16) } else { (-1.0, 0.24) };
+    let heading = Quat::from_rotation_y(w.pose.heading);
+    let middle = heading * Vec3::Z * way * 0.8;
+    let (lies, slope) = scene::footing(terrain, flat(w.unit.position) + Vec2::new(middle.x, middle.z), 1.6);
+    // How much higher than where he stood his boots end up.
+    let lift = lift + lies.y - (slope * middle).y - terrain.height_at(flat(w.unit.position));
+    let over = Quat::IDENTITY.slerp(slope, limp) * Quat::from_axis_angle(heading * Vec3::X, way * limp * limp * 1.5);
+    let moved = Affine3A::from_translation(foot + Vec3::Y * lift * limp)
+        * Affine3A::from_quat(over)
+        * Affine3A::from_translation(-foot);
+    Look { limp, moved, ..look }
+}
+
 impl Effects {
     /// Adds what the tick from `prev` to `cur`, `dt` seconds long, gave rise
     /// to. `poses` must already have been moved on to `cur`.
@@ -100,12 +123,7 @@ impl Effects {
             let pose = poses.at(shot.by, 1.0);
             let target = Vec3::from(shot.to);
             let shell = by.kind == UnitKind::Tank;
-            let muzzle = if shell {
-                let (foot, slope) = scene::footing(terrain, flat(by.position), by.size);
-                Figure::Foreman.skeleton().spot("muzzle", &scene::tank_bones(foot, slope, &pose))
-            } else {
-                footing(terrain, by, pose.aim).transform_point3(SOLDIER_MUZZLE)
-            };
+            let muzzle = scene::spot(terrain, by, &pose, "muzzle").unwrap_or(Vec3::from(shot.from));
             let scatter = Vec3::new(self.air.roll() - 0.5, self.air.roll() * 0.4, self.air.roll() - 0.5);
             let hit = target + scatter * if shell { 1.0 } else { 1.4 };
             let ahead = (hit - muzzle).normalize_or(Vec3::Z);
@@ -201,10 +219,8 @@ impl Effects {
         let (exhausts, track) = match unit.kind {
             UnitKind::Rifleman => return,
             UnitKind::Tank => {
-                let (foot, slope) = scene::footing(terrain, flat(unit.position), unit.size);
-                let bones = scene::tank_bones(foot, slope, now);
-                let pipes = ["exhaust.l", "exhaust.r"].map(|p| Figure::Foreman.skeleton().spot(p, &bones));
-                (pipes.to_vec(), (0.94, 0.20, 0.55))
+                let pipes = ["exhaust.l", "exhaust.r"].into_iter().filter_map(|p| scene::spot(terrain, unit, now, p));
+                (pipes.collect(), (0.94, 0.20, 0.55))
             }
             UnitKind::Truck => (TRUCK_EXHAUST.map(|p| place.transform_point3(p)).to_vec(), (0.66, 0.13, 0.32)),
         };
@@ -318,20 +334,7 @@ impl Effects {
             let (foot, slope) = scene::footing(terrain, flat(w.unit.position), w.unit.size);
             let sunk = (age - wreck_life(w.unit.kind) + SINKING).max(0.0) / SINKING;
             let foot = foot - Vec3::Y * sunk * 2.2;
-            // A man goes over on his back or his face; a vehicle stays put and burns.
-            let man = w.unit.kind == UnitKind::Rifleman;
-            let over = if man {
-                let down = (age / 0.45).min(1.0);
-                let way = if w.unit.entity.index().is_multiple_of(2) { 1.0 } else { -1.0 };
-                Quat::from_axis_angle(Quat::from_rotation_y(w.pose.heading) * Vec3::X, way * down * down * 1.5)
-            } else {
-                Quat::IDENTITY
-            };
-            let fall = Affine3A::from_translation(foot + Vec3::Y * if man { 0.12 } else { 0.0 })
-                * Affine3A::from_quat(over)
-                * Affine3A::from_translation(-foot);
-            let tint = if man { [0.0; 4] } else { CHARRED };
-            let look = Look { tint, moved: fall, ..Look::of(&w.unit) };
+            let look = remains(w, age, foot, terrain);
             scene::draw_unit(w.unit.kind, foot, slope, &w.pose, &look, out);
         }
         for r in &self.ruins {
@@ -383,6 +386,7 @@ fn near_metal(cur: &Snapshot, target: Vec3) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::Figure;
     use im_sim::ShotView;
 
     fn unit(i: u32, kind: UnitKind, x: f32) -> UnitView {
@@ -477,14 +481,30 @@ mod tests {
     }
 
     #[test]
-    fn a_man_falls_down() {
-        let mut s = Scene::new(snapshot(0, &[unit(4, UnitKind::Rifleman, 20.0)]));
-        for tick in 1..15 {
-            s.step(snapshot(tick, &[]));
+    fn a_man_falls_down_and_lies_along_the_ground() {
+        // One falls on his face, the next on his back.
+        for (index, rise) in [(4, Vec2::ZERO), (4, Vec2::new(0.3, -0.4)), (5, Vec2::new(0.0, 0.5)), (5, Vec2::X * -0.5)]
+        {
+            let mut s = Scene::new(snapshot(0, &[unit(index, UnitKind::Rifleman, 20.0)]));
+            s.terrain = TerrainView::sloping(rise, 32, 2.0);
+            for tick in 1..15 {
+                s.step(snapshot(tick, &[]));
+            }
+            assert_eq!(s.draw().figures(Figure::Rifleman as u32).count(), 1);
+            let w = &s.effects.wrecks[0];
+            let foot = Vec3::new(20.0, s.terrain.height_at(Vec2::splat(20.0)), 20.0);
+            let clear = |joint: &str, age: f32| {
+                let look = remains(w, age, foot, &s.terrain);
+                let (figure, bones) = scene::posed(w.unit.kind, foot, Quat::IDENTITY, &w.pose, &look).unwrap();
+                let at = bones[figure.skeleton().bone(joint)].transform_point3(figure.skeleton().joint(joint));
+                at.y - s.terrain.height_at(flat(at.to_array()))
+            };
+            assert!(clear("head", 0.0) > 1.2, "he starts on his feet");
+            for joint in ["head", "pelvis", "foot.l", "foot.r"] {
+                let up = clear(joint, 1.0);
+                assert!((0.0..0.45).contains(&up), "man {index}'s {joint} is {up} m up on a slope of {rise}");
+            }
         }
-        let out = s.draw();
-        let body = out.by_model()[models::Model::Soldier as usize][0];
-        assert!(body.rows[1][1].abs() < 0.2, "his up now points sideways: {:?}", body.rows);
     }
 
     #[test]

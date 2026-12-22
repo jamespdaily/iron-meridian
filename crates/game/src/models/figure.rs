@@ -51,8 +51,22 @@ impl Skeleton {
         ron::from_str(text).expect("a figure's description, which a test reads")
     }
 
-    fn bone(&self, name: &str) -> usize {
+    /// What each bone does when the figure stays as it was built: nothing.
+    pub fn at_rest(&self) -> Vec<Affine3A> {
+        vec![Affine3A::IDENTITY; self.bones.len()]
+    }
+
+    pub fn bone(&self, name: &str) -> usize {
         self.bones.iter().position(|b| b.name == name).unwrap_or_else(|| panic!("no bone called {name}"))
+    }
+
+    /// Where a bone turns, on the figure as it was built.
+    pub fn joint(&self, name: &str) -> Vec3 {
+        self.bones[self.bone(name)].at
+    }
+
+    pub fn spot_as_built(&self, name: &str) -> Vec3 {
+        self.points.get(name).unwrap_or_else(|| panic!("no spot called {name}")).at
     }
 
     /// Where a named spot is on a figure whose bones are at `pose`.
@@ -61,9 +75,9 @@ impl Skeleton {
         pose[spot.bone].transform_point3(spot.at)
     }
 
-    /// Metres from one link of its tracks to the next.
-    pub fn link(&self) -> f32 {
-        self.link.expect("only asked of what has tracks")
+    /// Metres from one link of its tracks to the next, if it has any.
+    pub fn link(&self) -> Option<f32> {
+        self.link
     }
 
     /// Moves the figure to `place` after rolling its wheels `travel` metres and

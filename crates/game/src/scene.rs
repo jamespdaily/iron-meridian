@@ -1,6 +1,6 @@
 //! Turns simulation snapshots into what the renderer draws.
 
-use crate::models::{self, Figure, HIP, HQ_LAMP, Model, PUMP_PIVOT};
+use crate::models::{self, Figure, HQ_LAMP, Model, PUMP_PIVOT, soldier};
 use crate::pose::{Pose, Poses};
 use glam::{Affine3A, Quat, Vec2, Vec3};
 use im_ecs::Entity;
@@ -41,6 +41,14 @@ impl TerrainView {
     #[cfg(test)]
     pub(crate) fn level(height: f32, cells: u32, cell_size: f32) -> TerrainView {
         TerrainView { heights: vec![height; ((cells + 1) * (cells + 1)) as usize], cells, cell_size }
+    }
+
+    /// Ground that climbs `rise` metres for each metre along x and z.
+    #[cfg(test)]
+    pub(crate) fn sloping(rise: Vec2, cells: u32, cell_size: f32) -> TerrainView {
+        let height = |i: u32, j: u32| rise.dot(Vec2::new(i as f32, j as f32) * cell_size);
+        let heights = (0..=cells).flat_map(|j| (0..=cells).map(move |i| height(i, j))).collect();
+        TerrainView { heights, cells, cell_size }
     }
 
     pub fn mesh(&self) -> MeshData {
@@ -174,65 +182,73 @@ pub(crate) struct Look {
     pub seed: f32,
     /// Moves all of it once it is posed.
     pub moved: Affine3A,
+    /// 0 for the living to 1 for the dead.
+    pub limp: f32,
 }
 
 impl Look {
     pub fn of(unit: &UnitView) -> Look {
         let (team, seed) = (owner_color(unit.owner), seed(unit.entity));
-        Look { team, tint: [0.0; 4], seed, moved: Affine3A::IDENTITY }
+        Look { team, tint: [0.0; 4], seed, moved: Affine3A::IDENTITY, limp: 0.0 }
     }
 }
 
-/// Where a tank's bones are when it stands at `foot`, and so its named spots too.
-pub(crate) fn tank_bones(foot: Vec3, slope: Quat, pose: &Pose) -> Vec<Affine3A> {
+/// The figure a unit is drawn as, if it is finished, and where its bones are
+/// when it stands at `foot` on ground that leans by `slope`.
+pub(crate) fn posed(
+    kind: UnitKind,
+    foot: Vec3,
+    slope: Quat,
+    pose: &Pose,
+    look: &Look,
+) -> Option<(Figure, Vec<Affine3A>)> {
     let turn = Quat::from_rotation_y;
-    // The hull rocks back a little as the gun fires.
-    let kick = Quat::from_axis_angle(turn(pose.aim) * Vec3::NEG_X, pose.recoil * 0.035);
-    let hull = Affine3A::from_rotation_translation(slope * kick * turn(pose.heading), foot);
-    let turret = Affine3A::from_quat(turn(pose.aim - pose.heading));
-    let gun = Affine3A::from_translation(Vec3::NEG_Z * pose.recoil * GUN_SLIDE);
-    Figure::Foreman.skeleton().pose(hull, pose.travel, &[("turret", turret), ("gun", gun)])
+    match kind {
+        UnitKind::Tank => {
+            // The hull rocks back a little as the gun fires.
+            let kick = Quat::from_axis_angle(turn(pose.aim) * Vec3::NEG_X, pose.recoil * 0.035);
+            let hull = look.moved * Affine3A::from_rotation_translation(slope * kick * turn(pose.heading), foot);
+            let turret = Affine3A::from_quat(turn(pose.aim - pose.heading));
+            let gun = Affine3A::from_translation(Vec3::NEG_Z * pose.recoil * GUN_SLIDE);
+            let bones = Figure::Foreman.skeleton().pose(hull, pose.travel, &[("turret", turret), ("gun", gun)]);
+            Some((Figure::Foreman, bones))
+        }
+        UnitKind::Rifleman => {
+            // Men stand upright whatever the ground does.
+            let place = look.moved * Affine3A::from_rotation_translation(turn(pose.heading), foot);
+            let bones = soldier::bones(Figure::Rifleman.skeleton(), pose, look.seed, look.limp);
+            Some((Figure::Rifleman, bones.into_iter().map(|b| place * b).collect()))
+        }
+        UnitKind::Truck => None,
+    }
+}
+
+/// Where a named spot on a unit is, such as its muzzle.
+pub(crate) fn spot(terrain: &TerrainView, unit: &UnitView, pose: &Pose, name: &str) -> Option<Vec3> {
+    let (foot, slope) = footing(terrain, Vec2::new(unit.position[0], unit.position[2]), unit.size);
+    let (figure, bones) = posed(unit.kind, foot, slope, pose, &Look::of(unit))?;
+    Some(figure.skeleton().spot(name, &bones))
 }
 
 /// One unit standing at `foot` on ground that leans by `slope`.
 pub(crate) fn draw_unit(kind: UnitKind, foot: Vec3, slope: Quat, pose: &Pose, look: &Look, out: &mut DrawList) {
-    let turn = Quat::from_rotation_y;
-    let place = |rotation: Quat, offset: Vec3| Affine3A::from_rotation_translation(rotation, offset);
-    let mut add = |model: Model, place: Affine3A, travel: f32| {
-        let copy = ModelInstance::new(look.moved * place, look.team);
-        let team = [look.team[0], look.team[1], look.team[2], travel];
-        out.push(model as u32, ModelInstance { team, tint: look.tint, seed: look.seed, ..copy });
-    };
-    match kind {
-        UnitKind::Tank => {
-            let bones: Vec<_> = tank_bones(foot, slope, pose).into_iter().map(|b| look.moved * b).collect();
-            let copy = FigureCopy {
-                position: look.moved.transform_point3(foot),
-                team: look.team,
-                links: pose.travel / Figure::Foreman.skeleton().link(),
-                tint: look.tint,
-                seed: look.seed,
-            };
-            out.push_figure(Figure::Foreman as u32, copy, &bones);
-        }
-        UnitKind::Truck => {
-            // Rolling over rough ground.
-            let sway = Quat::from_rotation_z((pose.travel * 1.9).sin() * 0.022 * pose.stride);
-            add(Model::Truck, place(slope * turn(pose.heading) * sway, foot), pose.travel);
-        }
-        UnitKind::Rifleman => {
-            // Men stand upright whatever the ground does.
-            let step = pose.travel * 2.3;
-            let bob = Vec3::Y * (step * 2.0).cos().abs() * 0.05 * pose.stride;
-            let lean = Quat::from_rotation_x(0.12 * pose.stride - 0.06 * pose.recoil);
-            let body = place(turn(pose.heading), foot + bob);
-            add(Model::Soldier, body * place(lean, Vec3::ZERO), 0.0);
-            for side in [1.0, -1.0] {
-                let swing = Quat::from_rotation_x((step).sin() * side * 0.65 * pose.stride);
-                add(Model::SoldierLeg, body * place(swing, HIP * Vec3::new(side, 1.0, 1.0)), 0.0);
-            }
-        }
+    if let Some((figure, bones)) = posed(kind, foot, slope, pose, look) {
+        let copy = FigureCopy {
+            position: look.moved.transform_point3(foot),
+            team: look.team,
+            links: figure.skeleton().link().map_or(0.0, |link| pose.travel / link),
+            tint: look.tint,
+            seed: look.seed,
+        };
+        out.push_figure(figure as u32, copy, &bones);
+        return;
     }
+    // Only the truck is left. It rolls over rough ground.
+    let sway = Quat::from_rotation_z((pose.travel * 1.9).sin() * 0.022 * pose.stride);
+    let turn = slope * Quat::from_rotation_y(pose.heading) * sway;
+    let copy = ModelInstance::new(look.moved * Affine3A::from_rotation_translation(turn, foot), look.team);
+    let team = [look.team[0], look.team[1], look.team[2], pose.travel];
+    out.push(Model::Truck as u32, ModelInstance { team, tint: look.tint, seed: look.seed, ..copy });
 }
 
 /// How far a building `built` (0..=1) of the way is still below the ground.
@@ -578,9 +594,8 @@ mod tests {
         let cur = snapshot(&[(0, 4.0), (1, 7.0), (3, 30.0)]);
         let (out, centres) = draw(&prev, &cur, 0.25, |_| false);
         assert_eq!(centres.iter().map(|c| c.x).collect::<Vec<_>>(), [1.0, 7.0, 22.5]);
-        let drawn: Vec<f32> = copies(&out, Model::Soldier).iter().map(|i| i.position().x).collect();
+        let drawn: Vec<f32> = out.figures(Figure::Rifleman as u32).map(|f| f.position.x).collect();
         assert_eq!(drawn, [1.0, 7.0, 22.5]);
-        assert_eq!(copies(&out, Model::SoldierLeg).len(), 6);
     }
 
     #[test]
@@ -595,7 +610,9 @@ mod tests {
     fn a_tanks_gun_follows_its_aim_and_slides_back_when_it_fires() {
         let muzzle = |aim: f32, recoil: f32| {
             let pose = Pose { aim, recoil, ..Pose::default() };
-            Figure::Foreman.skeleton().spot("muzzle", &tank_bones(Vec3::ZERO, Quat::IDENTITY, &pose))
+            let look = Look { team: [0.0; 3], tint: [0.0; 4], seed: 0.0, moved: Affine3A::IDENTITY, limp: 0.0 };
+            let (figure, bones) = posed(UnitKind::Tank, Vec3::ZERO, Quat::IDENTITY, &pose, &look).unwrap();
+            figure.skeleton().spot("muzzle", &bones)
         };
         let (ahead, right) = (muzzle(0.0, 0.0), muzzle(FRAC_PI_2, 0.0));
         assert!(ahead.z > 2.0 && ahead.x.abs() < 1e-3, "{ahead}");

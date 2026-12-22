@@ -12,6 +12,8 @@ use std::f32::consts::{PI, TAU};
 const MOVING: f32 = 0.06;
 /// Ticks a turret stays on its target after a shot.
 const HOLD_AIM: u32 = 50;
+/// Seconds in a tick.
+const TICK: f32 = 0.05;
 /// How much of its recoil a gun keeps each tick.
 const RECOIL_LEFT: f32 = 0.72;
 
@@ -27,6 +29,10 @@ pub struct Pose {
     pub travel: f32,
     /// 0 standing to 1 in full stride.
     pub stride: f32,
+    /// 0 with its weapon at rest to 1 with it up and aimed.
+    pub ready: f32,
+    /// Seconds since it was first seen.
+    pub age: f32,
 }
 
 struct Track {
@@ -84,6 +90,7 @@ impl Poses {
         for shot in &cur.shots {
             if let Some(track) = self.tracks.get_mut(&shot.by) {
                 track.cur.recoil = 1.0;
+                track.cur.ready = track.cur.ready.max(0.85);
                 track.hold_aim = HOLD_AIM;
                 track.cur.aim = heading_of(ground(shot.to) - ground(shot.from));
             }
@@ -122,6 +129,8 @@ impl Poses {
             pose.aim = turn_towards(pose.aim, pose.heading, weapon);
         }
         pose.stride += (if moving { 1.0 } else { 0.0 } - pose.stride) * 0.35;
+        pose.ready += (if track.hold_aim > 0 { 1.0 } else { 0.0 } - pose.ready) * 0.3;
+        pose.age += TICK;
         pose.recoil *= RECOIL_LEFT;
     }
 
@@ -141,6 +150,8 @@ impl Poses {
             recoil: if cur.recoil > prev.recoil { cur.recoil } else { mix(prev.recoil, cur.recoil) },
             travel: mix(prev.travel, cur.travel),
             stride: mix(prev.stride, cur.stride),
+            ready: mix(prev.ready, cur.ready),
+            age: mix(prev.age, cur.age),
         }
     }
 }
