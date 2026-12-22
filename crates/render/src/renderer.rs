@@ -1,23 +1,23 @@
 use crate::context::Context;
-use crate::graph::{FrameGraph, Start, Usage};
+use crate::graph::{FrameGraph, ImageId, Plan, Start, Usage};
 use crate::mesh::{self, MeshData};
-use crate::pipeline::{self, Kind};
-use crate::resources::{Buffer, Image, one_time_submit};
+use crate::pipeline::{PUSH_STAGES, Pipelines, Solid};
+use crate::resources::{Buffer, Image, ImageInfo, one_time_submit};
+use crate::shadow::{self, ATLAS_SIZE, CASCADE_SIZE, CASCADES};
 use crate::swapchain::Swapchain;
+use crate::targets::{DEPTH_FORMAT, Targets};
+use crate::timing::{PassTime, Timer};
 use anyhow::{Result, bail};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const FRAMES_IN_FLIGHT: usize = 2;
-const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 const OFFSCREEN_FORMAT: vk::Format = vk::Format::R8G8B8A8_SRGB;
-/// Hazy, warm industrial sky; also the fog colour. Linear RGB.
-const SKY: [f32; 3] = [0.3, 0.27, 0.22];
 
 /// Where frames go.
 pub enum Target {
@@ -43,6 +43,11 @@ pub struct SceneView {
     pub sun_direction: Vec3,
     /// Fog density per metre.
     pub fog_density: f32,
+    /// The nearest and furthest the ground can be from the camera, metres:
+    /// where shadows are drawn.
+    pub shadow_range: (f32, f32),
+    /// Seconds on the clock that moves the clouds.
+    pub time: f32,
 }
 
 /// The debug UI for one frame, as egui produced it.
@@ -63,14 +68,36 @@ pub struct UnitInstance {
     pub color: [f32; 4],
 }
 
-/// Push constants shared by every pipeline. Matches `Scene` in the shaders.
+/// What every pass knows about the frame. Matches `Frame` in shaders/lib/frame.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(crate) struct SceneConstants {
-    view_proj: [f32; 16],
-    sun_dir: [f32; 4],
-    camera_pos: [f32; 4],
-    sky: [f32; 4],
+struct FrameUniforms {
+    view_proj: Mat4,
+    inv_view_proj_relative: Mat4,
+    cascades: [Mat4; CASCADES],
+    cascade_texel: [f32; CASCADES],
+    sun_dir: Vec4,
+    camera_pos: Vec4,
+    screen: Vec4,
+}
+
+impl FrameUniforms {
+    fn new(view: &SceneView, extent: vk::Extent2D) -> FrameUniforms {
+        let sun = view.sun_direction.normalize();
+        let cascades = shadow::fit(view.view_proj, sun, view.shadow_range);
+        let (width, height) = (extent.width as f32, extent.height as f32);
+        // The view's rows are unit vectors, so this row's length is the projection's vertical scale.
+        let focal = view.view_proj.row(1).truncate().length();
+        FrameUniforms {
+            view_proj: view.view_proj,
+            inv_view_proj_relative: (view.view_proj * Mat4::from_translation(view.camera_position)).inverse(),
+            cascades: cascades.view_proj,
+            cascade_texel: cascades.texel,
+            sun_dir: sun.extend(0.0),
+            camera_pos: view.camera_position.extend(view.fog_density),
+            screen: Vec4::new(width, height, focal * height / 2.0, view.time),
+        }
+    }
 }
 
 struct GpuMesh {
@@ -85,8 +112,40 @@ struct Frame {
     in_flight: vk::Fence,
     image_available: vk::Semaphore,
     instances: Buffer,
+    uniforms: Buffer,
+    sets: Sets,
+    timer: Timer,
     /// egui textures to free once this frame's previous submission has finished.
     textures_to_free: Vec<egui::TextureId>,
+}
+
+/// One frame in flight's descriptor sets. Rewritten when the targets are rebuilt.
+#[derive(Default)]
+struct Sets {
+    scene: vk::DescriptorSet,
+    ao: vk::DescriptorSet,
+    ao_blur: vk::DescriptorSet,
+    /// Reads the lit scene, for the first step down.
+    bloom_source: vk::DescriptorSet,
+    /// Reads each bloom level.
+    bloom: Vec<vk::DescriptorSet>,
+    tonemap: vk::DescriptorSet,
+}
+
+/// The passes of a frame, in the order the graph runs them.
+#[derive(Clone, Copy)]
+enum Pass {
+    Shadows,
+    Depth,
+    Occlusion,
+    OcclusionBlur,
+    Scene,
+    /// Fills this bloom level from the one above it.
+    BloomDown(usize),
+    /// Adds the level below onto this one.
+    BloomUp(usize),
+    Tonemap,
+    Ui,
 }
 
 enum Output {
@@ -102,10 +161,13 @@ pub struct Renderer {
     upload_pool: vk::CommandPool,
     allocator: Option<Arc<Mutex<Allocator>>>,
     output: Option<Output>,
-    depth: Option<Image>,
-    layout: vk::PipelineLayout,
-    terrain_pipeline: vk::Pipeline,
-    unit_pipeline: vk::Pipeline,
+    targets: Option<Targets>,
+    shadow_atlas: Option<Image>,
+    pipelines: Pipelines,
+    descriptors: vk::DescriptorPool,
+    linear_clamp: vk::Sampler,
+    shadow_sampler: vk::Sampler,
+    gpu_times: Vec<PassTime>,
     terrain: Option<GpuMesh>,
     cube: Option<GpuMesh>,
     frames: Vec<Frame>,
@@ -141,11 +203,13 @@ impl Renderer {
                 let image = Image::new(
                     device,
                     allocator_ref,
-                    "offscreen colour",
-                    OFFSCREEN_FORMAT,
-                    extent,
-                    vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
-                    vk::ImageAspectFlags::COLOR,
+                    &ImageInfo {
+                        name: "offscreen colour",
+                        format: OFFSCREEN_FORMAT,
+                        extent,
+                        usage: vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+                        samples: vk::SampleCountFlags::TYPE_1,
+                    },
                 )?;
                 Output::Offscreen { image, extent }
             }
@@ -154,10 +218,30 @@ impl Renderer {
             Output::Swapchain { swapchain, .. } => (swapchain.format, swapchain.extent),
             Output::Offscreen { extent, .. } => (OFFSCREEN_FORMAT, *extent),
         };
-        let depth = create_depth(device, allocator_ref, extent)?;
-        let layout = pipeline::create_layout(device)?;
-        let terrain_pipeline = pipeline::create(device, layout, Kind::Terrain, color_format, DEPTH_FORMAT)?;
-        let unit_pipeline = pipeline::create(device, layout, Kind::Units, color_format, DEPTH_FORMAT)?;
+        let targets = Targets::new(device, allocator_ref, extent)?;
+        let shadow_atlas = Image::new(
+            device,
+            allocator_ref,
+            &ImageInfo {
+                name: "shadow atlas",
+                format: DEPTH_FORMAT,
+                extent: vk::Extent2D { width: ATLAS_SIZE, height: ATLAS_SIZE },
+                usage: vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                samples: vk::SampleCountFlags::TYPE_1,
+            },
+        )?;
+        let pipelines = Pipelines::new(device, color_format)?;
+        let sampler = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        // Reverse-Z: lit where the surface is at least as near the sun as the map says.
+        let comparison = sampler.compare_enable(true).compare_op(vk::CompareOp::GREATER_OR_EQUAL);
+        // SAFETY: valid create infos on a live device.
+        let (linear_clamp, shadow_sampler) =
+            unsafe { (device.create_sampler(&sampler, None)?, device.create_sampler(&comparison, None)?) };
+        let descriptors = descriptor_pool(device)?;
         let terrain_mesh = upload_mesh(&ctx, allocator_ref, "terrain", terrain)?;
         let cube = upload_mesh(&ctx, allocator_ref, "cube", &mesh::cube())?;
 
@@ -178,7 +262,25 @@ impl Renderer {
                 (pool, cmd, fence, sem)
             };
             let instances = instance_buffer(device, allocator_ref, i, 1024)?;
-            frames.push(Frame { pool, cmd, in_flight, image_available, instances, textures_to_free: Vec::new() });
+            let uniforms = Buffer::new(
+                device,
+                allocator_ref,
+                &format!("frame uniforms (frame {i})"),
+                size_of::<FrameUniforms>() as u64,
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+                MemoryLocation::CpuToGpu,
+            )?;
+            frames.push(Frame {
+                pool,
+                cmd,
+                in_flight,
+                image_available,
+                instances,
+                uniforms,
+                sets: Sets::default(),
+                timer: Timer::new(device, ctx.timestamp_period.is_some())?,
+                textures_to_free: Vec::new(),
+            });
         }
         drop(guard);
 
@@ -207,21 +309,68 @@ impl Renderer {
             )?
         };
 
-        Ok(Renderer {
+        let mut renderer = Renderer {
             egui: Some(egui),
             upload_pool,
             allocator: Some(allocator),
             output: Some(output),
-            depth: Some(depth),
-            layout,
-            terrain_pipeline,
-            unit_pipeline,
+            targets: Some(targets),
+            shadow_atlas: Some(shadow_atlas),
+            pipelines,
+            descriptors,
+            linear_clamp,
+            shadow_sampler,
+            gpu_times: Vec::new(),
             terrain: Some(terrain_mesh),
             cube: Some(cube),
             frames,
             frame_index: 0,
             ctx,
-        })
+        };
+        renderer.write_sets()?;
+        Ok(renderer)
+    }
+
+    /// Points every descriptor set at the current targets. Nothing may be using the old ones.
+    fn write_sets(&mut self) -> Result<()> {
+        let device = &self.ctx.device;
+        let targets = self.targets.as_ref().expect("targets exist");
+        let atlas = self.shadow_atlas.as_ref().expect("shadow atlas exists").view;
+        let (scene, screen) = (self.pipelines.scene.set, self.pipelines.screen.set);
+        // SAFETY: the caller guarantees the sets are idle; the pool holds enough for every frame.
+        unsafe { device.reset_descriptor_pool(self.descriptors, vk::DescriptorPoolResetFlags::empty())? };
+        for frame in &mut self.frames {
+            let set = |layout, bindings: [Binding; 3]| {
+                write_set(device, self.descriptors, layout, frame.uniforms.handle, bindings)
+            };
+            // Passes that read one image have it in both slots.
+            let screen_set = |a: vk::ImageView, b: vk::ImageView| {
+                set(screen, [Binding::Image(a), Binding::Image(b), Binding::Sampler(self.linear_clamp)])
+            };
+            let (depth, light) = (targets.depth.view, targets.color.view);
+            let raw = targets.occlusion_raw.view;
+            frame.sets = Sets {
+                scene: set(
+                    scene,
+                    [
+                        Binding::Image(atlas),
+                        Binding::Sampler(self.shadow_sampler),
+                        Binding::Image(targets.occlusion.view),
+                    ],
+                )?,
+                ao: screen_set(depth, depth)?,
+                ao_blur: screen_set(raw, depth)?,
+                bloom_source: screen_set(light, light)?,
+                bloom: targets.bloom.iter().map(|b| screen_set(b.view, b.view)).collect::<Result<_>>()?,
+                tonemap: screen_set(light, targets.bloom[0].view)?,
+            };
+        }
+        Ok(())
+    }
+
+    /// What the GPU spent on each pass of a recent frame; empty if it can't say.
+    pub fn gpu_times(&self) -> &[PassTime] {
+        &self.gpu_times
     }
 
     pub fn gpu_name(&self) -> &str {
@@ -266,6 +415,9 @@ impl Renderer {
             profiling::scope!("wait for frame in flight");
             // SAFETY: the fence belongs to this device.
             unsafe { device.wait_for_fences(&[fence], true, u64::MAX)? };
+        }
+        if let Some(period) = self.ctx.timestamp_period {
+            self.gpu_times = self.frames[frame_index].timer.read(&device, period)?;
         }
         // That frame is finished, so the textures it was last to use can go.
         let to_free = std::mem::take(&mut self.frames[frame_index].textures_to_free);
@@ -319,14 +471,9 @@ impl Renderer {
         self.ensure_instance_capacity(frame_index, units.len())?;
         self.frames[frame_index].instances.write(units);
 
-        let constants = SceneConstants {
-            view_proj: view.view_proj.to_cols_array(),
-            sun_dir: view.sun_direction.normalize().extend(0.0).to_array(),
-            camera_pos: view.camera_position.extend(view.fog_density).to_array(),
-            sky: [SKY[0], SKY[1], SKY[2], 1.0],
-        };
-        let present = image_index.is_some();
-        self.record(frame_index, image, view_handle, extent, &constants, units.len() as u32, present, ui.as_ref())?;
+        self.frames[frame_index].uniforms.write(&[FrameUniforms::new(view, extent)]);
+        let output = OutputImage { image, view: view_handle, extent, present: image_index.is_some() };
+        self.record(frame_index, &output, units.len() as u32, ui.as_ref())?;
         if let Some(ui) = &mut ui {
             self.frames[frame_index].textures_to_free.extend(ui.textures_delta.free.drain());
         }
@@ -374,135 +521,248 @@ impl Renderer {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Declares the frame's passes to a graph, in order.
+    fn plan(&self, output: &OutputImage, has_ui: bool) -> (Plan, Vec<Pass>) {
+        use Usage::{ColorAttachment, DepthAttachment, DepthResolve, Sampled};
+        let targets = self.targets.as_ref().expect("targets exist");
+        let mut graph = FrameGraph::new();
+        // One set of images serves both frames in flight; the graph orders their use.
+        let mut target =
+            |name, image: &Image, last| graph.import(name, image.handle, image.aspect, Start::Discard { last }, None);
+        let atlas = target("shadow atlas", self.shadow_atlas.as_ref().expect("shadow atlas exists"), Sampled);
+        let depth_msaa = target("depth (4 samples)", &targets.depth_msaa, DepthAttachment);
+        let depth = target("depth", &targets.depth, Sampled);
+        let raw = target("occlusion (raw)", &targets.occlusion_raw, Sampled);
+        let occlusion = target("occlusion", &targets.occlusion, Sampled);
+        let light_msaa = target("light (4 samples)", &targets.color_msaa, ColorAttachment);
+        let light = target("light", &targets.color, Sampled);
+        let bloom: Vec<_> = targets.bloom.iter().map(|b| target("bloom", b, Sampled)).collect();
+        let finish = if output.present { Usage::Present } else { Usage::TransferSrc };
+        let color = graph.import(
+            "colour",
+            output.image,
+            vk::ImageAspectFlags::COLOR,
+            Start::Discard { last: finish },
+            Some(finish),
+        );
+
+        let mut passes = Vec::new();
+        let mut pass = |kind, name, uses: &[(ImageId, Usage)]| {
+            graph.pass(name, uses);
+            passes.push(kind);
+        };
+        pass(Pass::Shadows, "shadows", &[(atlas, DepthAttachment)]);
+        pass(Pass::Depth, "depth", &[(depth_msaa, DepthResolve), (depth, DepthResolve)]);
+        pass(Pass::Occlusion, "occlusion", &[(depth, Sampled), (raw, ColorAttachment)]);
+        pass(Pass::OcclusionBlur, "occlusion", &[(raw, Sampled), (depth, Sampled), (occlusion, ColorAttachment)]);
+        pass(
+            Pass::Scene,
+            "scene",
+            &[
+                (atlas, Sampled),
+                (occlusion, Sampled),
+                (depth_msaa, DepthAttachment),
+                (light_msaa, ColorAttachment),
+                (light, ColorAttachment),
+            ],
+        );
+        for level in 0..bloom.len() {
+            let source = if level == 0 { light } else { bloom[level - 1] };
+            pass(Pass::BloomDown(level), "bloom", &[(source, Sampled), (bloom[level], ColorAttachment)]);
+        }
+        for level in (0..bloom.len() - 1).rev() {
+            pass(Pass::BloomUp(level), "bloom", &[(bloom[level + 1], Sampled), (bloom[level], ColorAttachment)]);
+        }
+        pass(Pass::Tonemap, "tone map", &[(light, Sampled), (bloom[0], Sampled), (color, ColorAttachment)]);
+        if has_ui {
+            pass(Pass::Ui, "ui", &[(color, ColorAttachment)]);
+        }
+        (graph.plan(), passes)
+    }
+
     fn record(
         &mut self,
         frame_index: usize,
-        image: vk::Image,
-        view: vk::ImageView,
-        extent: vk::Extent2D,
-        constants: &SceneConstants,
+        output: &OutputImage,
         unit_count: u32,
-        present: bool,
         ui: Option<&UiFrame>,
     ) -> Result<()> {
         profiling::scope!("record");
         let device = self.ctx.device.clone();
         let device = &device;
-        let frame = &self.frames[frame_index];
-        let (cmd, pool, instances) = (frame.cmd, frame.pool, frame.instances.handle);
-        let depth = self.depth.as_ref().expect("depth exists");
-        let depth = (depth.handle, depth.view);
-        let terrain = self.terrain.as_ref().expect("terrain exists");
-        let terrain = (terrain.vertices.handle, terrain.indices.handle, terrain.index_count);
-        let cube = self.cube.as_ref().expect("cube exists");
-        let cube = (cube.vertices.handle, cube.indices.handle, cube.index_count);
-        // SAFETY: the pool's previous submission finished (fence waited in `render`),
-        // and every handle recorded here is live.
+        let (plan, passes) = self.plan(output, ui.is_some());
+        let (cmd, pool) = (self.frames[frame_index].cmd, self.frames[frame_index].pool);
+        // SAFETY: the pool's previous submission finished (fence waited in `render`).
         unsafe {
             device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty())?;
             device.begin_command_buffer(
                 cmd,
                 &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
-
-            let mut graph = FrameGraph::new();
-            let output = if present { Usage::Present } else { Usage::TransferSrc };
-            let color_id = graph.import(
-                "colour",
-                image,
-                vk::ImageAspectFlags::COLOR,
-                Start::Discard { last: output },
-                Some(output),
-            );
-            // One depth image serves both frames in flight; the graph orders their use.
-            let depth_id = graph.import(
-                "depth",
-                depth.0,
-                vk::ImageAspectFlags::DEPTH,
-                Start::Discard { last: Usage::DepthAttachment },
-                None,
-            );
-            graph.pass("scene", &[(color_id, Usage::ColorAttachment), (depth_id, Usage::DepthAttachment)]);
-            if ui.is_some() {
-                graph.pass("ui", &[(color_id, Usage::ColorAttachment)]);
-            }
-            let plan = graph.plan();
-            plan.record_before(device, cmd, 0);
-
-            let color = [vk::RenderingAttachmentInfo::default()
-                .image_view(view)
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [SKY[0], SKY[1], SKY[2], 1.0] } })];
-            let depth_attachment = vk::RenderingAttachmentInfo::default()
-                .image_view(depth.1)
-                .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } });
-            let area = vk::Rect2D { offset: vk::Offset2D::default(), extent };
-            device.cmd_begin_rendering(
-                cmd,
-                &vk::RenderingInfo::default()
-                    .render_area(area)
-                    .layer_count(1)
-                    .color_attachments(&color)
-                    .depth_attachment(&depth_attachment),
-            );
-            device.cmd_set_viewport(
-                cmd,
-                0,
-                &[vk::Viewport {
-                    x: 0.0,
-                    y: 0.0,
-                    width: extent.width as f32,
-                    height: extent.height as f32,
-                    min_depth: 0.0,
-                    max_depth: 1.0,
-                }],
-            );
-            device.cmd_set_scissor(cmd, 0, &[area]);
-            device.cmd_push_constants(
-                cmd,
-                self.layout,
-                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                0,
-                bytemuck::bytes_of(constants),
-            );
-
-            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.terrain_pipeline);
-            device.cmd_bind_vertex_buffers(cmd, 0, &[terrain.0], &[0]);
-            device.cmd_bind_index_buffer(cmd, terrain.1, 0, vk::IndexType::UINT32);
-            device.cmd_draw_indexed(cmd, terrain.2, 1, 0, 0, 0);
-
-            if unit_count > 0 {
-                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.unit_pipeline);
-                device.cmd_bind_vertex_buffers(cmd, 0, &[cube.0, instances], &[0, 0]);
-                device.cmd_bind_index_buffer(cmd, cube.1, 0, vk::IndexType::UINT32);
-                device.cmd_draw_indexed(cmd, cube.2, unit_count, 0, 0, 0);
-            }
-            device.cmd_end_rendering(cmd);
-
-            if let Some(ui) = ui {
-                plan.record_before(device, cmd, 1);
-                let color = [vk::RenderingAttachmentInfo::default()
-                    .image_view(view)
-                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .load_op(vk::AttachmentLoadOp::LOAD)
-                    .store_op(vk::AttachmentStoreOp::STORE)];
-                device.cmd_begin_rendering(
-                    cmd,
-                    &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&color),
-                );
-                self.egui.as_mut().expect("egui exists").cmd_draw(cmd, extent, ui.pixels_per_point, ui.primitives)?;
-                device.cmd_end_rendering(cmd);
-            }
-            plan.record_before(device, cmd, plan.pass_count());
-            device.end_command_buffer(cmd)?;
         }
+        self.frames[frame_index].timer.reset(device, cmd);
+        for (i, &pass) in passes.iter().enumerate() {
+            self.frames[frame_index].timer.begin(device, cmd, plan.pass_name(i));
+            plan.record_before(device, cmd, i);
+            match (pass, ui) {
+                (Pass::Ui, Some(ui)) => {
+                    let color = [attachment(output.view, vk::AttachmentLoadOp::LOAD)];
+                    begin_rendering(device, cmd, output.extent, &color, None);
+                    let egui = self.egui.as_mut().expect("egui exists");
+                    egui.cmd_draw(cmd, output.extent, ui.pixels_per_point, ui.primitives)?;
+                    // SAFETY: matches the begin above.
+                    unsafe { device.cmd_end_rendering(cmd) };
+                }
+                _ => self.record_pass(&self.frames[frame_index], pass, output, unit_count),
+            }
+            self.frames[frame_index].timer.end(device, cmd);
+        }
+        plan.record_before(device, cmd, plan.pass_count());
+        // SAFETY: recording is complete.
+        unsafe { device.end_command_buffer(cmd)? };
         Ok(())
+    }
+
+    fn record_pass(&self, frame: &Frame, pass: Pass, output: &OutputImage, unit_count: u32) {
+        use vk::AttachmentLoadOp as Load;
+        let device = &self.ctx.device;
+        let cmd = frame.cmd;
+        let targets = self.targets.as_ref().expect("targets exist");
+        let pipelines = &self.pipelines;
+        let sets = &frame.sets;
+        let screen_pass = |pipeline, set, target: vk::ImageView, extent, load, params| {
+            begin_rendering(device, cmd, extent, &[attachment(target, load)], None);
+            self.draw_screen(cmd, pipeline, set, params);
+            // SAFETY: matches the begin above.
+            unsafe { device.cmd_end_rendering(cmd) };
+        };
+        // SAFETY: the command buffer is recording, and every handle recorded here is live until its fence signals.
+        unsafe {
+            match pass {
+                Pass::Shadows => {
+                    let atlas = self.shadow_atlas.as_ref().expect("shadow atlas exists");
+                    let depth =
+                        attachment(atlas.view, Load::CLEAR).image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL);
+                    begin_rendering(device, cmd, atlas.extent, &[], Some(&depth));
+                    self.bind(cmd, pipelines.scene.layout, sets.scene);
+                    for cascade in 0..CASCADES as u32 {
+                        let tile = vk::Offset2D {
+                            x: ((cascade & 1) * CASCADE_SIZE) as i32,
+                            y: ((cascade >> 1) * CASCADE_SIZE) as i32,
+                        };
+                        let size = vk::Extent2D { width: CASCADE_SIZE, height: CASCADE_SIZE };
+                        set_area(device, cmd, vk::Rect2D { offset: tile, extent: size });
+                        self.push(cmd, pipelines.scene.layout, [cascade, 0, 0, 0]);
+                        self.draw_solids(cmd, frame, unit_count, |s| s.shadow);
+                    }
+                    device.cmd_end_rendering(cmd);
+                }
+                Pass::Depth => {
+                    let depth = attachment(targets.depth_msaa.view, Load::CLEAR)
+                        .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                        // Averaging depths would invent surfaces that aren't there.
+                        .resolve_mode(vk::ResolveModeFlags::SAMPLE_ZERO)
+                        .resolve_image_view(targets.depth.view)
+                        .resolve_image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL);
+                    begin_rendering(device, cmd, output.extent, &[], Some(&depth));
+                    self.bind(cmd, pipelines.scene.layout, sets.scene);
+                    self.draw_solids(cmd, frame, unit_count, |s| s.depth);
+                    device.cmd_end_rendering(cmd);
+                }
+                Pass::Scene => {
+                    // The sky covers whatever solids don't, so there is nothing to clear.
+                    let color = attachment(targets.color_msaa.view, Load::DONT_CARE)
+                        .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                        .resolve_mode(vk::ResolveModeFlags::AVERAGE)
+                        .resolve_image_view(targets.color.view)
+                        .resolve_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                    let depth = attachment(targets.depth_msaa.view, Load::LOAD)
+                        .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                        .store_op(vk::AttachmentStoreOp::DONT_CARE);
+                    begin_rendering(device, cmd, output.extent, &[color], Some(&depth));
+                    self.bind(cmd, pipelines.scene.layout, sets.scene);
+                    self.draw_solids(cmd, frame, unit_count, |s| s.color);
+                    device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipelines.sky);
+                    device.cmd_draw(cmd, 3, 1, 0, 0);
+                    device.cmd_end_rendering(cmd);
+                }
+                Pass::Occlusion => {
+                    let target = &targets.occlusion_raw;
+                    screen_pass(pipelines.ao, sets.ao, target.view, target.extent, Load::DONT_CARE, [0.0; 4]);
+                }
+                Pass::OcclusionBlur => {
+                    let target = &targets.occlusion;
+                    screen_pass(pipelines.ao_blur, sets.ao_blur, target.view, target.extent, Load::DONT_CARE, [0.0; 4]);
+                }
+                Pass::BloomDown(level) => {
+                    let target = &targets.bloom[level];
+                    let source = if level == 0 { sets.bloom_source } else { sets.bloom[level - 1] };
+                    // Only the first step needs to tame single hot pixels.
+                    let params = [if level == 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
+                    screen_pass(pipelines.bloom_down, source, target.view, target.extent, Load::DONT_CARE, params);
+                }
+                Pass::BloomUp(level) => {
+                    let target = &targets.bloom[level];
+                    let source = sets.bloom[level + 1];
+                    screen_pass(pipelines.bloom_up, source, target.view, target.extent, Load::LOAD, [0.0; 4]);
+                }
+                Pass::Tonemap => {
+                    let params = [targets.bloom.len() as f32, 0.0, 0.0, 0.0];
+                    let (view, extent) = (output.view, output.extent);
+                    screen_pass(pipelines.tonemap, sets.tonemap, view, extent, Load::DONT_CARE, params);
+                }
+                Pass::Ui => unreachable!("`record` draws the UI itself"),
+            }
+        }
+    }
+
+    /// Draws the terrain and the units with whichever pipeline `which` picks.
+    fn draw_solids(
+        &self,
+        cmd: vk::CommandBuffer,
+        frame: &Frame,
+        unit_count: u32,
+        which: impl Fn(&Solid) -> vk::Pipeline,
+    ) {
+        let device = &self.ctx.device;
+        let terrain = self.terrain.as_ref().expect("terrain exists");
+        let cube = self.cube.as_ref().expect("cube exists");
+        // SAFETY: called inside a pass with matching attachments, with live buffers.
+        unsafe {
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, which(&self.pipelines.terrain));
+            device.cmd_bind_vertex_buffers(cmd, 0, &[terrain.vertices.handle], &[0]);
+            device.cmd_bind_index_buffer(cmd, terrain.indices.handle, 0, vk::IndexType::UINT32);
+            device.cmd_draw_indexed(cmd, terrain.index_count, 1, 0, 0, 0);
+            if unit_count > 0 {
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, which(&self.pipelines.units));
+                device.cmd_bind_vertex_buffers(cmd, 0, &[cube.vertices.handle, frame.instances.handle], &[0, 0]);
+                device.cmd_bind_index_buffer(cmd, cube.indices.handle, 0, vk::IndexType::UINT32);
+                device.cmd_draw_indexed(cmd, cube.index_count, unit_count, 0, 0, 0);
+            }
+        }
+    }
+
+    fn draw_screen(&self, cmd: vk::CommandBuffer, pipeline: vk::Pipeline, set: vk::DescriptorSet, params: [f32; 4]) {
+        let layout = self.pipelines.screen.layout;
+        self.bind(cmd, layout, set);
+        self.push(cmd, layout, params);
+        // SAFETY: called inside a pass with matching attachments.
+        unsafe {
+            self.ctx.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            self.ctx.device.cmd_draw(cmd, 3, 1, 0, 0);
+        }
+    }
+
+    fn bind(&self, cmd: vk::CommandBuffer, layout: vk::PipelineLayout, set: vk::DescriptorSet) {
+        // SAFETY: the set was allocated with this layout's set layout.
+        unsafe {
+            self.ctx.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[]);
+        }
+    }
+
+    fn push<T: Pod>(&self, cmd: vk::CommandBuffer, layout: vk::PipelineLayout, values: [T; 4]) {
+        // SAFETY: four 4-byte values fill the range every layout declares.
+        unsafe { self.ctx.device.cmd_push_constants(cmd, layout, PUSH_STAGES, 0, bytemuck::cast_slice(&values)) };
     }
 
     /// Reads the last offscreen frame back as tightly packed sRGB RGBA8 rows, top row first.
@@ -570,12 +830,13 @@ impl Renderer {
         }
         let extent = swapchain.extent;
         self.output = Some(Output::Swapchain { swapchain, size, vsync, stale: false });
-        let old_depth = self.depth.take().expect("depth exists");
+        let old = self.targets.take().expect("targets exist");
         let mut allocator = self.allocator();
-        old_depth.destroy(&self.ctx.device, &mut allocator);
-        let depth = create_depth(&self.ctx.device, &mut allocator, extent)?;
+        old.destroy(&self.ctx.device, &mut allocator);
+        let targets = Targets::new(&self.ctx.device, &mut allocator, extent)?;
         drop(allocator);
-        self.depth = Some(depth);
+        self.targets = Some(targets);
+        self.write_sets()?;
         Ok(false)
     }
 
@@ -617,17 +878,23 @@ impl Drop for Renderer {
                 device.destroy_semaphore(frame.image_available, None);
                 device.destroy_fence(frame.in_flight, None);
                 device.destroy_command_pool(frame.pool, None);
+                frame.timer.destroy(device);
                 frame.instances.destroy(device, allocator);
+                frame.uniforms.destroy(device, allocator);
             }
             for mesh in [self.terrain.take(), self.cube.take()].into_iter().flatten() {
                 mesh.vertices.destroy(device, allocator);
                 mesh.indices.destroy(device, allocator);
             }
-            device.destroy_pipeline(self.terrain_pipeline, None);
-            device.destroy_pipeline(self.unit_pipeline, None);
-            device.destroy_pipeline_layout(self.layout, None);
-            if let Some(depth) = self.depth.take() {
-                depth.destroy(device, allocator);
+            self.pipelines.destroy(device);
+            device.destroy_descriptor_pool(self.descriptors, None);
+            device.destroy_sampler(self.linear_clamp, None);
+            device.destroy_sampler(self.shadow_sampler, None);
+            if let Some(targets) = self.targets.take() {
+                targets.destroy(device, allocator);
+            }
+            if let Some(atlas) = self.shadow_atlas.take() {
+                atlas.destroy(device, allocator);
             }
             match self.output.take() {
                 Some(Output::Swapchain { swapchain, .. }) => swapchain.destroy(device),
@@ -644,16 +911,118 @@ impl Drop for Renderer {
     }
 }
 
-fn create_depth(device: &ash::Device, allocator: &mut Allocator, extent: vk::Extent2D) -> Result<Image> {
-    Image::new(
-        device,
-        allocator,
-        "depth",
-        DEPTH_FORMAT,
-        extent,
-        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
-        vk::ImageAspectFlags::DEPTH,
-    )
+/// The image a frame ends up in.
+struct OutputImage {
+    image: vk::Image,
+    view: vk::ImageView,
+    extent: vk::Extent2D,
+    /// Shown in a window, rather than read back.
+    present: bool,
+}
+
+/// What a descriptor slot after the uniforms holds.
+#[derive(Clone, Copy)]
+enum Binding {
+    Image(vk::ImageView),
+    Sampler(vk::Sampler),
+}
+
+/// Room for every set of every frame in flight at the longest bloom chain.
+fn descriptor_pool(device: &ash::Device) -> Result<vk::DescriptorPool> {
+    const SETS: u32 = 16 * FRAMES_IN_FLIGHT as u32;
+    let sizes = [
+        vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: SETS },
+        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: SETS * 2 },
+        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: SETS },
+    ];
+    let info = vk::DescriptorPoolCreateInfo::default().max_sets(SETS).pool_sizes(&sizes);
+    // SAFETY: valid create info on a live device.
+    Ok(unsafe { device.create_descriptor_pool(&info, None)? })
+}
+
+fn write_set(
+    device: &ash::Device,
+    pool: vk::DescriptorPool,
+    layout: vk::DescriptorSetLayout,
+    uniforms: vk::Buffer,
+    bindings: [Binding; 3],
+) -> Result<vk::DescriptorSet> {
+    let layouts = [layout];
+    let info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts);
+    // SAFETY: the pool and layout are live.
+    let set = unsafe { device.allocate_descriptor_sets(&info)? }[0];
+    let buffer = [vk::DescriptorBufferInfo { buffer: uniforms, offset: 0, range: vk::WHOLE_SIZE }];
+    let images = bindings.map(|b| match b {
+        Binding::Image(view) => {
+            let layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+            [vk::DescriptorImageInfo::default().image_view(view).image_layout(layout)]
+        }
+        Binding::Sampler(sampler) => [vk::DescriptorImageInfo::default().sampler(sampler)],
+    });
+    let mut writes = vec![
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .buffer_info(&buffer),
+    ];
+    for (i, (binding, info)) in bindings.iter().zip(&images).enumerate() {
+        let ty = match binding {
+            Binding::Image(_) => vk::DescriptorType::SAMPLED_IMAGE,
+            Binding::Sampler(_) => vk::DescriptorType::SAMPLER,
+        };
+        let write = vk::WriteDescriptorSet::default().dst_set(set).dst_binding(i as u32 + 1);
+        writes.push(write.descriptor_type(ty).image_info(info));
+    }
+    // SAFETY: the set was just allocated, and everything it points at is live.
+    unsafe { device.update_descriptor_sets(&writes, &[]) };
+    Ok(set)
+}
+
+/// A colour attachment that is kept, cleared to zero if it is cleared. (Zero is
+/// also the far end of reverse-Z depth.)
+fn attachment(view: vk::ImageView, load: vk::AttachmentLoadOp) -> vk::RenderingAttachmentInfo<'static> {
+    vk::RenderingAttachmentInfo::default()
+        .image_view(view)
+        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .load_op(load)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .clear_value(vk::ClearValue::default())
+}
+
+/// Starts rendering over the whole of `extent`.
+fn begin_rendering(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    extent: vk::Extent2D,
+    color: &[vk::RenderingAttachmentInfo],
+    depth: Option<&vk::RenderingAttachmentInfo>,
+) {
+    let area = vk::Rect2D { offset: vk::Offset2D::default(), extent };
+    let mut info = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(color);
+    if let Some(depth) = depth {
+        info = info.depth_attachment(depth);
+    }
+    // SAFETY: the command buffer is recording and the attachments are live.
+    unsafe { device.cmd_begin_rendering(cmd, &info) };
+    set_area(device, cmd, area);
+}
+
+/// Draws into `area` only.
+fn set_area(device: &ash::Device, cmd: vk::CommandBuffer, area: vk::Rect2D) {
+    let viewport = vk::Viewport {
+        x: area.offset.x as f32,
+        y: area.offset.y as f32,
+        width: area.extent.width as f32,
+        height: area.extent.height as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    // SAFETY: the command buffer is recording.
+    unsafe {
+        device.cmd_set_viewport(cmd, 0, &[viewport]);
+        device.cmd_set_scissor(cmd, 0, &[area]);
+    }
 }
 
 fn instance_buffer(device: &ash::Device, allocator: &mut Allocator, frame: usize, capacity: usize) -> Result<Buffer> {

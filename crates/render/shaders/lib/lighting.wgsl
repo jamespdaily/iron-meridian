@@ -1,0 +1,99 @@
+//!use frame
+//!use sky
+//!use noise
+// Physically based lighting shared by every solid surface.
+
+@group(0) @binding(1) var shadow_atlas: texture_depth_2d;
+@group(0) @binding(2) var shadow_sampler: sampler_comparison;
+@group(0) @binding(3) var ambient_occlusion: texture_2d<f32>;
+
+struct Surface {
+    // Linear RGB; for metals, the colour they reflect.
+    albedo: vec3<f32>,
+    normal: vec3<f32>,
+    // 0 mirror to 1 chalk.
+    roughness: f32,
+    // 0 or 1; between only where the two blend.
+    metallic: f32,
+    // Light it gives off itself.
+    emissive: vec3<f32>,
+}
+
+const PI = 3.14159265;
+
+// How much sun reaches a point: 0 in shadow, 1 in the open.
+fn sun_visibility(world: vec3<f32>, normal: vec3<f32>) -> f32 {
+    for (var i = 0; i < 4; i++) {
+        // Stepping off the surface stops it shadowing itself.
+        let texel = frame.cascade_texel[i];
+        let p = (frame.cascades[i] * vec4<f32>(world + normal * texel * 1.6, 1.0)).xyz;
+        // The margin keeps the filter below inside this cascade's tile.
+        if max(abs(p.x), abs(p.y)) > 0.99 || p.z < 0.0 || p.z > 1.0 {
+            continue;
+        }
+        let tile = vec2<f32>(f32(i & 1), f32(i >> 1u));
+        let uv = (vec2<f32>(p.x, -p.y) * 0.5 + 0.5 + tile) * 0.5;
+        let step = 1.0 / vec2<f32>(textureDimensions(shadow_atlas));
+        var lit = 0.0;
+        for (var y = -1.5; y < 2.0; y += 1.0) {
+            for (var x = -1.5; x < 2.0; x += 1.0) {
+                lit += textureSampleCompareLevel(shadow_atlas, shadow_sampler, uv + vec2<f32>(x, y) * step, p.z);
+            }
+        }
+        return lit / 16.0;
+    }
+    return 1.0;
+}
+
+// Broken cloud drifting over the map: 1 in the open, less under a cloud.
+fn cloud_light(world: vec3<f32>) -> f32 {
+    let on_ground = world.xz - frame.sun_dir.xz * (world.y / frame.sun_dir.y);
+    let cover = fbm(on_ground / 130.0 + frame.screen.w * vec2<f32>(0.012, 0.005), 0.0);
+    return mix(1.0, 0.35, smoothstep(0.5, 0.68, cover));
+}
+
+fn fresnel(f0: vec3<f32>, cos_theta: f32) -> vec3<f32> {
+    return f0 + (1.0 - f0) * pow(1.0 - cos_theta, 5.0);
+}
+
+// Light leaving `s` towards the camera. `pixel` is the fragment's position on screen.
+fn light(s: Surface, world: vec3<f32>, geometric_normal: vec3<f32>, pixel: vec4<f32>) -> vec3<f32> {
+    let v = normalize(frame.camera_pos.xyz - world);
+    let l = frame.sun_dir.xyz;
+    let h = normalize(v + l);
+    let n_v = max(dot(s.normal, v), 1e-3);
+    let n_l = max(dot(s.normal, l), 0.0);
+    let n_h = max(dot(s.normal, h), 0.0);
+    let f0 = mix(vec3<f32>(0.04), s.albedo, s.metallic);
+    let diffuse = s.albedo * (1.0 - s.metallic);
+
+    var color = s.emissive;
+
+    // The sun: GGX distribution, height-correlated Smith visibility, Schlick Fresnel.
+    if n_l > 0.0 {
+        let a = s.roughness * s.roughness;
+        let a2 = a * a;
+        let d = n_h * n_h * (a2 - 1.0) + 1.0;
+        let distribution = a2 / (PI * d * d);
+        let visibility =
+            0.5 / (n_l * sqrt(n_v * n_v * (1.0 - a2) + a2) + n_v * sqrt(n_l * n_l * (1.0 - a2) + a2));
+        let f = fresnel(f0, max(dot(v, h), 0.0));
+        let reflected = diffuse / PI * (1.0 - f) + distribution * visibility * f;
+        let reaching = sun_visibility(world, geometric_normal) * cloud_light(world);
+        color += reflected * SUN_COLOR * (SUN_STRENGTH * n_l * reaching);
+    }
+
+    // The sky: diffuse from the hemisphere the surface faces, and a blurred reflection.
+    let occlusion = textureLoad(ambient_occlusion, vec2<i32>(pixel.xy), 0).r;
+    let hemisphere = mix(vec3<f32>(0.13, 0.105, 0.08), vec3<f32>(0.30, 0.34, 0.41), s.normal.y * 0.5 + 0.5);
+    color += diffuse * hemisphere * occlusion;
+    let r = reflect(-v, s.normal);
+    let blurred = mix(sky_radiance(r), hemisphere, s.roughness);
+    // Karis's fit for how much of the environment a rough surface reflects.
+    let c = s.roughness * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let e = min(c.x * c.x, exp2(-9.28 * n_v)) * c.x + c.y;
+    let scale = vec2<f32>(-1.04, 1.04) * e + c.zw;
+    color += blurred * (f0 * scale.x + scale.y) * occlusion;
+
+    return apply_haze(color, world);
+}

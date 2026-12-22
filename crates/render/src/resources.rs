@@ -62,26 +62,29 @@ impl Buffer {
 pub struct Image {
     pub handle: vk::Image,
     pub view: vk::ImageView,
+    pub extent: vk::Extent2D,
+    pub aspect: vk::ImageAspectFlags,
     allocation: Option<Allocation>,
 }
 
+pub struct ImageInfo<'a> {
+    pub name: &'a str,
+    pub format: vk::Format,
+    pub extent: vk::Extent2D,
+    pub usage: vk::ImageUsageFlags,
+    pub samples: vk::SampleCountFlags,
+}
+
 impl Image {
-    pub fn new(
-        device: &ash::Device,
-        allocator: &mut Allocator,
-        name: &str,
-        format: vk::Format,
-        extent: vk::Extent2D,
-        usage: vk::ImageUsageFlags,
-        aspect: vk::ImageAspectFlags,
-    ) -> Result<Image> {
+    pub fn new(device: &ash::Device, allocator: &mut Allocator, image: &ImageInfo) -> Result<Image> {
+        let &ImageInfo { name, format, extent, usage, samples } = image;
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
             .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
             .mip_levels(1)
             .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
+            .samples(samples)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage);
         // SAFETY: valid create info on a live device.
@@ -97,8 +100,13 @@ impl Image {
         })?;
         // SAFETY: the allocation was made for this image's requirements.
         unsafe { device.bind_image_memory(handle, allocation.memory(), allocation.offset())? };
+        let aspect = if usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT) {
+            vk::ImageAspectFlags::DEPTH
+        } else {
+            vk::ImageAspectFlags::COLOR
+        };
         let view = create_view(device, handle, format, aspect)?;
-        Ok(Image { handle, view, allocation: Some(allocation) })
+        Ok(Image { handle, view, extent, aspect, allocation: Some(allocation) })
     }
 
     pub fn destroy(mut self, device: &ash::Device, allocator: &mut Allocator) {

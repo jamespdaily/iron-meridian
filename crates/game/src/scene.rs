@@ -8,7 +8,7 @@ use im_sim::{BuildingKind, BuildingView, PlayerId, Snapshot, Terrain};
 /// Placeholder army colours by owner (linear RGB): olive drab, oxide red.
 const OWNER_COLORS: [[f32; 3]; 2] = [[0.09, 0.11, 0.04], [0.3, 0.035, 0.02]];
 /// Selected units are drawn in pale brass until there is a proper selection decal.
-const SELECTED_COLOR: [f32; 3] = [0.75, 0.6, 0.25];
+const SELECTED_COLOR: [f32; 3] = [0.5, 0.36, 0.1];
 /// Buildings are a lighter shade of their owner's colour, so they read apart from units.
 const BUILDING_TINT: f32 = 2.2;
 /// How much of a building's cube sits below the ground, so it reads as low and wide.

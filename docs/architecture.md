@@ -101,7 +101,7 @@ How the classic RTS games scale to thousands of units over a network: **send onl
 
 Vulkan 1.3 with dynamic rendering, synchronization2, descriptor indexing (bindless) and buffer device addresses.
 
-**Frame structure (render graph):** each frame is declared as a graph of passes and the images each one uses. The graph works out every layout transition and barrier; its planning is pure, so the barrier rules are unit-tested without a GPU. Phase 1 has two passes, the scene and the UI. Reusing memory between passes and async compute are added when there are passes that need them.
+**Frame structure (render graph):** each frame is declared as a graph of passes and the images each one uses. The graph works out every layout transition and barrier; its planning is pure, so the barrier rules are unit-tested without a GPU. Section 15 lists today's passes. Reusing memory between passes and async compute are added when there are passes that need them.
 
 **Passes (high tier):**
 1. **GPU culling:** frustum and occlusion culling on the GPU. Draws are issued indirectly, and meshlets go to mesh shaders.
@@ -197,9 +197,24 @@ Three rules keep a match from locking up. A match tries other terrain until ever
 
 The AI's idle fighters defend the base first, then take points in squads of three, two squads per decision, and push at the enemy headquarters once eight are left over. An attack order on an enemy *unit* still chases in a straight line and can be stopped by a cliff.
 
-## 15. Open technical questions
+## 15. Phase 4: the vertical slice
 
-- Visibility buffer or thin G-buffer (decided by prototyping in Phase 1–2).
+Phase 4 lands in slices, each its own pull request: **lighting (4a)**, **Diesel Bloc models (4b)**, **battle effects (4c)**, **sound (4d)** and **the game UI (4e)**.
+
+**4a, lighting.** The scene is lit in linear HDR and only turned into screen colours at the end. The passes, in order:
+
+1. **Shadows:** four sun cascades of 2048² in one atlas. Each covers a sphere around its slice of the view and moves in whole texels, so edges don't crawl as the camera moves. The camera says how near and far the ground on screen can be, so no resolution goes to empty air.
+2. **Depth:** solids only, four samples a pixel, also resolved to one sample for the next pass. The scene pass then shades only what is visible.
+3. **Occlusion:** Scalable Ambient Obscurance and a depth-aware 4 × 4 blur. It darkens only light from the sky, never the sun.
+4. **Scene:** four samples a pixel. GGX for the sun, an analytic sky for ambient light and reflections, drifting cloud shadow, and haze that thickens in low ground and glows towards the sun. The ground's material is procedural, and noise layers finer than a pixel fade out instead of shimmering.
+5. **Bloom:** a chain of up to six half-size steps, down and back up.
+6. **Tone map:** exposure, an ACES film curve, a slight grade, vignette and dither. The UI draws after it, so its colours are exact.
+
+MSAA rather than TAA: it needs no motion vectors and never smears small moving units. That is revisited with DLSS, which replaces both. Cascades are the shadow path for every tier for now; ray-traced shadows come later as the high tier's. WGSL has no includes, so `build.rs` expands `//!use name` lines from `shaders/lib`. The debug panel shows each pass's GPU time. There are no quality settings yet.
+
+## 16. Open technical questions
+
+- Visibility buffer or thin G-buffer. Forward shading over a depth prepass holds until there are many dynamic lights (4c).
 - Shader language once mesh shaders and ray tracing arrive: Slang or HLSL (Slang preferred).
 - Network topology for multiplayer: peer-to-peer or relay server (Phase 5).
 - Prediction for the possessed commander under lockstep (Phase 5).

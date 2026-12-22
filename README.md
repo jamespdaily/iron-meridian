@@ -5,7 +5,7 @@ A dieselpunk real-time strategy game on a custom Rust + Vulkan engine. Personal 
 - [Game design](docs/game-design.md): pillars, factions, systems, UI and art direction, phases
 - [Technical architecture](docs/architecture.md): engine, deterministic simulation, renderer, UI, assets, tools
 
-**Status:** Phase 1 (engine skeleton) done: deterministic simulation, Vulkan renderer with a frame graph, RTS camera, debug panel, Tracy profiling.
+**Status:** Phase 3 (a full match against the computer) done. Phase 4 (the Diesel Bloc at final quality) is under way: the lighting is in; units and buildings are still cubes.
 
 ## Build and run
 
@@ -40,7 +40,7 @@ cargo run --release -- --help
 | Right-click (building selected) | Set where its new units gather |
 | Ctrl+0–9 | Make the selection a control group |
 | 0–9 | Recall a control group; press twice to centre the camera on it |
-| F1 | Debug panel: frame-time graph, pause / step / speed, state hash, camera, GPU |
+| F1 | Debug panel: frame-time graph, GPU time per render pass, pause / step / speed, state hash, camera, GPU |
 | Esc | Cancel placing or attack-move, else quit |
 
 **A match:** destroy the enemy headquarters to win. Each side starts with a headquarters, a refinery, a factory, three trucks, eight riflemen, 300 fuel and 40 Command Points.
@@ -64,7 +64,7 @@ interpolation, UI build, command recording and the wait for the GPU.
 | `crates/core` | Fixed-point maths, PCG32 random numbers, state hashing: deterministic on every platform |
 | `crates/ecs` | Entity handles and component storage with deterministic iteration |
 | `crates/sim` | The game simulation: 20 Hz ticks, commands in, state hash out; no floats, no OS |
-| `crates/render` | Vulkan 1.3 renderer (dynamic rendering, synchronization2, reverse-Z), frame graph, egui drawing |
+| `crates/render` | Vulkan 1.3 renderer (dynamic rendering, synchronization2, reverse-Z), frame graph, sun shadows, ambient occlusion, HDR and bloom, egui drawing |
 | `crates/game` | The client: window, input, RTS camera, simulation clock, interpolation, picking, debug panel |
 
 ## Tests

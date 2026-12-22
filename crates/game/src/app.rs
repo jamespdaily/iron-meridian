@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use glam::{Vec2, Vec3};
 use im_ecs::Entity;
 use im_game::camera::RtsCamera;
-use im_game::clock::SimClock;
+use im_game::clock::{SimClock, TICK};
 use im_game::debug_ui::{DebugAction, DebugInfo, DebugPanel, HISTORY};
 use im_game::scene::{TerrainView, building_hit, ghost, ground_arc, interpolate, push_structures};
 use im_game::selection::{self, Selection};
@@ -565,6 +565,8 @@ impl Game {
             camera_position: self.camera.eye(),
             sun_direction: SUN,
             fog_density: FOG_DENSITY,
+            shadow_range: self.camera.shadow_range(),
+            time: self.world.tick() as f32 * TICK.as_secs_f32(),
         }
     }
 
@@ -584,6 +586,7 @@ impl Game {
             selected: self.selection.units().len(),
             state_hash,
             gpu: renderer.gpu_name(),
+            gpu_times: renderer.gpu_times(),
             validation_errors: renderer.validation_enabled().then(|| renderer.validation_errors()),
             resolution: (width, height),
         };

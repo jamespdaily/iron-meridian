@@ -76,6 +76,14 @@ impl RtsCamera {
         self.distance = (self.distance * ZOOM_STEP.powf(steps)).clamp(MIN_DISTANCE, MAX_DISTANCE);
     }
 
+    /// The nearest and furthest the ground on screen can be, metres. Generous
+    /// at both ends, because hills rise above the focus and valleys fall below.
+    pub fn shadow_range(&self) -> (f32, f32) {
+        let half_fov = (FOV_Y_DEGREES / 2.0).to_radians();
+        let height = self.pitch().sin() * self.distance;
+        (height * 0.6, height / (self.pitch() - half_fov).sin() * 1.15)
+    }
+
     /// Projection × view with reverse-Z depth and y-up clip space.
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
         let proj = directx::perspective_infinite_reverse(FOV_Y_DEGREES.to_radians(), aspect, NEAR_PLANE);
@@ -180,6 +188,20 @@ mod tests {
         let (origin, dir) = c.ray(ndc, size.x / size.y);
         let along = (world - origin).dot(dir);
         assert!((origin + dir * along - world).length() < 0.01);
+    }
+
+    #[test]
+    fn shadows_reach_all_the_ground_on_screen() {
+        let mut c = camera();
+        for distance in [MIN_DISTANCE, 140.0, MAX_DISTANCE] {
+            c.distance = distance;
+            let (near, far) = c.shadow_range();
+            for y in [-1.0, 1.0] {
+                let (origin, dir) = c.ray(Vec2::new(0.0, y), 16.0 / 9.0);
+                let to_ground = (origin.y - c.focus_height) / -dir.y;
+                assert!(near < to_ground && to_ground < far, "{to_ground} m, not within {near}..{far}");
+            }
+        }
     }
 
     #[test]
