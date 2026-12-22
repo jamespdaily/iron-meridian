@@ -5,3 +5,5 @@
 .DS_Store
 /screenshots
 *.png
+__pycache__/
+/art/figures/work/

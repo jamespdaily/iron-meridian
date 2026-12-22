@@ -14,7 +14,8 @@ const SITE: (i32, i32) = (36, 64);
 
 fn world_on(units_per_player: u32, heights: Vec<Fixed>) -> World {
     let cell_size = Fixed::from_int(2);
-    let config = SimConfig { seed: 5, units_per_player, terrain_cells: CELLS, cell_size, bases: true };
+    let config =
+        SimConfig { seed: 5, units_per_player, tanks_per_player: 0, terrain_cells: CELLS, cell_size, bases: true };
     World::with_terrain(&config, Terrain::from_heights(CELLS, cell_size, heights))
 }
 

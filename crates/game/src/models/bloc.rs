@@ -3,7 +3,7 @@
 
 use super::kit::{Kit, Paint, glowing, matte, metal, paint, slick};
 use glam::{Quat, Vec2, Vec3};
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI};
 
 /// Field paint: mostly the owner's colour, so a side reads from its hulls.
 const ARMOUR: Paint = paint([0.10, 0.10, 0.075], 0.7, 0.55);
@@ -15,7 +15,6 @@ const GUNMETAL: Paint = metal([0.16, 0.155, 0.15], 0.38);
 const RUST: Paint = matte([0.16, 0.062, 0.028], 0.85);
 const BRASS: Paint = metal([0.72, 0.48, 0.2], 0.32);
 const RUBBER: Paint = matte([0.022, 0.021, 0.02], 0.85);
-const TRACK: Paint = metal([0.13, 0.115, 0.10], 0.62);
 const CANVAS: Paint = matte([0.17, 0.145, 0.09], 0.95);
 const WOOD: Paint = matte([0.15, 0.085, 0.042], 0.8);
 const CONCRETE: Paint = matte([0.20, 0.19, 0.17], 0.92);
@@ -52,147 +51,6 @@ fn stack(k: &mut Kit, base: Vec3, radius: f32, height: f32, paint: Paint) {
             paint,
         );
         k.turned(&[(radius * 0.8, height * 0.99), (radius * 0.8, height * 1.004)], 12, SOOT);
-    });
-}
-
-/// A row of rivet heads along a line.
-fn rivets(k: &mut Kit, from: Vec3, to: Vec3, count: u32, out: Vec3, size: f32, paint: Paint) {
-    for i in 0..count {
-        let p = from.lerp(to, i as f32 / (count - 1).max(1) as f32);
-        k.at(p, Quat::from_rotation_arc(Vec3::Y, out), |k| k.turned(&[(size, 0.0), (0.0, size * 0.8)], 5, paint));
-    }
-}
-
-// ---- Tank ----
-
-pub const TURRET_PIVOT: Vec3 = Vec3::new(0.0, 1.30, 0.05);
-/// From the turret's pivot.
-pub const GUN_PIVOT: Vec3 = Vec3::new(0.0, 0.34, 0.62);
-
-pub fn tank_hull(k: &mut Kit) {
-    k.both_sides(|k, s| {
-        k.track(s * 0.92, 0.50, 3.1, 0.86, TRACK);
-        // Road wheels, a drive sprocket and an idler, standing proud of the track.
-        for (z, r) in [(-0.78, 0.27), (-0.26, 0.27), (0.26, 0.27), (0.78, 0.27)] {
-            k.wheel(v(s * 1.17, 0.31, z), r, 0.09, ARMOUR_DARK);
-            k.wheel(v(s * 1.21, 0.31, z), 0.09, 0.08, STEEL);
-        }
-        for z in [-1.12, 1.12] {
-            k.wheel(v(s * 1.17, 0.45, z), 0.29, 0.09, STEEL);
-            k.wheel(v(s * 1.21, 0.45, z), 0.11, 0.08, ARMOUR_DARK);
-        }
-        // Fenders, with the owner's stripe along the edge.
-        k.block(v(s * 0.93, 0.95, 0.0), v(0.58, 0.07, 3.0), 0.025, ARMOUR);
-        k.block(v(s * 1.215, 0.90, 0.1), v(0.045, 0.15, 1.9), 0.015, INSIGNIA);
-        k.slab(
-            &outline(&[(1.42, 0.93), (1.68, 0.70), (1.72, 0.74), (1.50, 0.985)]),
-            (s * 0.93 - 0.29, s * 0.93 + 0.29),
-            0.012,
-            ARMOUR,
-        );
-        // Stowage: a tool box, a rolled tarpaulin and fuel cans.
-        k.block(v(s * 0.95, 1.10, 0.72), v(0.34, 0.22, 0.62), 0.035, ARMOUR_DARK);
-        k.at(v(s * 0.95, 1.10, -0.02), Quat::from_rotation_x(FRAC_PI_2), |k| {
-            k.turned(&[(0.09, -0.36), (0.115, -0.33), (0.115, 0.33), (0.09, 0.36)], 9, CANVAS);
-        });
-        k.block(v(s * 0.86, 1.13, -0.62), v(0.15, 0.30, 0.24), 0.03, RUST);
-        k.block(v(s * 1.04, 1.13, -0.62), v(0.15, 0.30, 0.24), 0.03, ARMOUR);
-        // Exhausts climb off the engine deck.
-        k.rod(v(s * 0.42, 1.02, -1.18), v(s * 0.42, 1.16, -1.36), 0.085, 9, RUST);
-        stack(k, v(s * 0.42, 1.10, -1.38), 0.095, 0.62, RUST);
-        // Headlamps in guards.
-        k.at(v(s * 0.52, 1.06, 1.22), Quat::from_rotation_x(FRAC_PI_2), |k| {
-            k.turned(&[(0.07, -0.10), (0.115, 0.0), (0.115, 0.05)], 10, GUNMETAL);
-            k.turned(&[(0.09, 0.045), (0.09, 0.06)], 10, LAMP);
-        });
-        k.rod(v(s * 0.52, 0.90, 1.18), v(s * 0.52, 1.0, 1.18), 0.03, 6, GUNMETAL);
-        // Tow hooks.
-        k.block(v(s * 0.42, 0.52, 1.53), v(0.10, 0.14, 0.12), 0.02, STEEL);
-        rivets(k, v(s * 0.60, 0.985, 1.05), v(s * 0.60, 0.985, -0.95), 9, Vec3::Y, 0.024, STEEL);
-    });
-    // The hull: a blunt wedge at the front, a sloped engine deck behind.
-    let hull = outline(&[
-        (-1.42, 0.42),
-        (-1.20, 0.26),
-        (1.10, 0.26),
-        (1.52, 0.58),
-        (1.44, 0.74),
-        (0.78, 1.20),
-        (-0.62, 1.20),
-        (-1.36, 1.02),
-        (-1.50, 0.80),
-    ]);
-    k.slab(&hull, (-0.68, 0.68), 0.045, ARMOUR);
-    // Spare links bolted over the nose, a driver's visor and an engine grille.
-    for i in 0..5 {
-        let x = -0.36 + i as f32 * 0.18;
-        k.at(v(x, 0.84, 1.33), Quat::from_rotation_x(0.60), |k| {
-            k.block(Vec3::ZERO, v(0.15, 0.045, 0.20), 0.012, TRACK)
-        });
-    }
-    k.at(v(-0.26, 1.10, 0.94), Quat::from_rotation_x(0.60), |k| {
-        k.block(Vec3::ZERO, v(0.36, 0.08, 0.15), 0.02, ARMOUR_DARK);
-        k.block(v(0.0, 0.035, 0.03), v(0.22, 0.03, 0.05), 0.005, GLASS);
-    });
-    for i in 0..6 {
-        k.block(v(0.0, 1.145 - i as f32 * 0.024, -0.72 - i as f32 * 0.10), v(0.70, 0.05, 0.05), 0.012, GUNMETAL);
-    }
-    rivets(k, v(-0.58, 0.66, 1.50), v(0.58, 0.66, 1.50), 8, Vec3::Z, 0.026, STEEL);
-}
-
-/// Origin at the turret ring.
-pub fn tank_turret(k: &mut Kit) {
-    k.turned(&[(0.66, -0.12), (0.66, 0.05)], 20, GUNMETAL);
-    // Slab-sided, cut back at the cheeks, with an overhanging bustle.
-    let side = outline(&[
-        (-0.95, 0.12),
-        (-0.80, 0.04),
-        (0.55, 0.04),
-        (0.70, 0.20),
-        (0.52, 0.60),
-        (-0.35, 0.68),
-        (-0.95, 0.60),
-    ]);
-    k.slab(&side, (-0.52, 0.52), 0.05, ARMOUR);
-    k.both_sides(|k, s| {
-        k.at(v(s * 0.52, 0.0, -0.08), Quat::from_rotation_z(s * 0.16), |k| {
-            let cheek = outline(&[(-0.70, 0.08), (0.42, 0.08), (0.50, 0.22), (0.34, 0.52), (-0.70, 0.55)]);
-            k.slab(&cheek, (-0.08, 0.16), 0.035, ARMOUR);
-            k.block(v(s * 0.0 + 0.04, 0.33, -0.28), v(0.262, 0.17, 0.30), 0.01, INSIGNIA);
-        });
-        rivets(k, v(s * 0.44, 0.655, 0.25), v(s * 0.44, 0.685, -0.32), 4, Vec3::Y, 0.024, STEEL);
-    });
-    // Mantlet, commander's cupola, loader's hatch.
-    k.block(v(0.0, 0.34, 0.62), v(0.58, 0.40, 0.22), 0.07, ARMOUR_DARK);
-    k.at(v(0.22, 0.62, -0.25), Quat::IDENTITY, |k| {
-        k.turned(&[(0.25, 0.0), (0.25, 0.15), (0.21, 0.20)], 14, ARMOUR);
-        k.turned(&[(0.18, 0.19), (0.17, 0.24), (0.0, 0.27)], 12, ARMOUR_DARK);
-        for i in 0..6 {
-            let a = i as f32 / 6.0 * TAU;
-            k.at(v(a.sin() * 0.245, 0.11, a.cos() * 0.245), Quat::from_rotation_y(a), |k| {
-                k.block(Vec3::ZERO, v(0.10, 0.05, 0.03), 0.008, GLASS)
-            });
-        }
-    });
-    k.at(v(-0.24, 0.65, -0.20), Quat::IDENTITY, |k| {
-        k.turned(&[(0.17, 0.0), (0.16, 0.05), (0.0, 0.065)], 10, ARMOUR_DARK)
-    });
-    // A machine gun by the hatch, a basket on the bustle, an aerial.
-    k.rod(v(-0.24, 0.80, -0.22), v(-0.24, 0.86, 0.36), 0.026, 6, GUNMETAL);
-    k.block(v(-0.24, 0.80, -0.20), v(0.07, 0.11, 0.24), 0.015, GUNMETAL);
-    k.at(v(0.0, 0.34, -1.06), Quat::from_rotation_z(FRAC_PI_2), |k| {
-        k.turned(&[(0.10, -0.42), (0.13, -0.38), (0.13, 0.38), (0.10, 0.42)], 9, CANVAS);
-    });
-    k.rod(v(-0.40, 0.60, -0.82), v(-0.44, 1.75, -0.98), 0.012, 5, GUNMETAL);
-}
-
-/// Origin at the breech; recoils along -z.
-pub fn tank_gun(k: &mut Kit) {
-    k.at(Vec3::ZERO, Quat::from_rotation_x(FRAC_PI_2), |k| {
-        k.turned(&[(0.15, 0.0), (0.15, 0.34), (0.105, 0.42), (0.085, 1.45)], 12, ARMOUR_DARK);
-        k.turned(&[(0.085, 1.42), (0.135, 1.46), (0.135, 1.70), (0.10, 1.74)], 12, GUNMETAL);
-        k.turned(&[(0.07, 1.735), (0.07, 1.745)], 10, SOOT);
-        k.turned(&[(0.112, 0.92), (0.112, 1.02)], 12, INSIGNIA);
     });
 }
 
@@ -254,7 +112,7 @@ pub fn soldier_leg(k: &mut Kit) {
     k.block(v(0.0, -0.60, 0.03), v(0.17, 0.24, 0.30), 0.045, RUBBER);
 }
 
-/// Everything above the hips, at one and a bit times life size, as miniatures are.
+/// Everything above the hips, a little larger than life.
 pub fn soldier(k: &mut Kit) {
     // A greatcoat that flares below the belt.
     let skirt = outline(&[(-0.21, 0.42), (0.21, 0.42), (0.16, 0.92), (-0.16, 0.92)]);

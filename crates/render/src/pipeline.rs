@@ -1,6 +1,7 @@
 //! Shader interfaces and graphics pipelines.
 
 use crate::effects::{Mark, Particle};
+use crate::figure::{FigureInstance, FigureVertex};
 use crate::mesh::{ModelInstance, ModelVertex, Vertex};
 use crate::targets::DEPTH_FORMAT;
 use anyhow::Result;
@@ -16,6 +17,7 @@ macro_rules! shader {
 
 const TERRAIN: &[u8] = shader!("terrain");
 const MODEL: &[u8] = shader!("model");
+const FIGURE: &[u8] = shader!("figure");
 const SKY: &[u8] = shader!("sky");
 const AO: &[u8] = shader!("ao");
 const AO_BLUR: &[u8] = shader!("ao_blur");
@@ -35,6 +37,17 @@ const F4: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
 const TERRAIN_VERTEX: Inputs<2> = [(0, F3, 0), (1, F3, 12)];
 const MODEL_VERTEX: Inputs<5> = [(0, F3, 0), (1, F3, 12), (2, F4, 24), (3, F4, 40), (4, F1, 56)];
 const MODEL_INSTANCE: Inputs<6> = [(5, F4, 0), (6, F4, 16), (7, F4, 32), (8, F4, 48), (9, F4, 64), (10, F1, 80)];
+const FIGURE_VERTEX: Inputs<8> = [
+    (0, F3, 0),
+    (1, vk::Format::R8G8B8A8_UINT, 32),
+    (2, vk::Format::R8G8B8A8_UNORM, 36),
+    (3, vk::Format::R16G16B16A16_SFLOAT, 40),
+    (4, vk::Format::R16G16B16A16_SNORM, 12),
+    (5, vk::Format::R16G16B16A16_SNORM, 20),
+    (6, vk::Format::R16G16_UNORM, 28),
+    (7, vk::Format::R8G8B8A8_SNORM, 48),
+];
+const FIGURE_INSTANCE: Inputs<4> = [(8, F4, 0), (9, vk::Format::R32_UINT, 16), (10, F4, 20), (11, F1, 36)];
 const PARTICLE_INSTANCE: Inputs<4> = [(0, F4, 0), (1, F4, 16), (2, F4, 32), (3, F4, 48)];
 const MARK_INSTANCE: Inputs<2> = [(0, F4, 0), (1, F4, 16)];
 const UI_VERTEX: Inputs<4> = [(0, F2, 0), (1, F2, 8), (2, F4, 16), (3, F1, 32)];
@@ -51,10 +64,11 @@ pub struct Interface {
 }
 
 impl Interface {
-    /// Bindings are the frame's uniforms at 0, then `rest` from 1.
-    fn new(device: &ash::Device, rest: &[vk::DescriptorType]) -> Result<Interface> {
-        let bindings: Vec<_> = std::iter::once(&vk::DescriptorType::UNIFORM_BUFFER)
-            .chain(rest)
+    /// `kinds` are bound from 0. Pipelines that use it see `outer`'s set, if
+    /// any, as group 0 and this one after it.
+    fn new(device: &ash::Device, kinds: &[vk::DescriptorType], outer: Option<&Interface>) -> Result<Interface> {
+        let bindings: Vec<_> = kinds
+            .iter()
             .enumerate()
             .map(|(i, &ty)| {
                 vk::DescriptorSetLayoutBinding::default()
@@ -71,7 +85,7 @@ impl Interface {
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                 None,
             )?;
-            let sets = [set];
+            let sets: Vec<_> = outer.map(|o| o.set).into_iter().chain([set]).collect();
             let layout = device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&ranges),
                 None,
@@ -97,6 +111,8 @@ enum Input {
     Terrain,
     /// A model plus one [`ModelInstance`] per copy.
     Model,
+    /// A figure plus one [`FigureInstance`] per copy.
+    Figure,
     /// One [`Particle`] per quad.
     Particle,
     /// One [`Mark`] per quad.
@@ -147,12 +163,15 @@ pub struct Solid {
 
 pub struct Pipelines {
     /// Things in the world: shadow map, comparison sampler, occlusion, marks on
-    /// the ground, sampler, depth.
+    /// the ground, sampler, depth, figures' bones.
     pub scene: Interface,
+    /// One figure's textures and their sampler, on top of `scene`.
+    pub figure: Interface,
     /// Full-screen passes and the UI: two images and a sampler.
     pub screen: Interface,
     pub terrain: Solid,
     pub models: Solid,
+    pub figures: Solid,
     pub sky: vk::Pipeline,
     pub particles: vk::Pipeline,
     pub marks: vk::Pipeline,
@@ -170,14 +189,27 @@ impl Pipelines {
         use vk::DescriptorType as D;
         let scene = Interface::new(
             device,
-            &[D::SAMPLED_IMAGE, D::SAMPLER, D::SAMPLED_IMAGE, D::SAMPLED_IMAGE, D::SAMPLER, D::SAMPLED_IMAGE],
+            &[
+                D::UNIFORM_BUFFER,
+                D::SAMPLED_IMAGE,
+                D::SAMPLER,
+                D::SAMPLED_IMAGE,
+                D::SAMPLED_IMAGE,
+                D::SAMPLER,
+                D::SAMPLED_IMAGE,
+                D::STORAGE_BUFFER,
+            ],
+            None,
         )?;
-        let screen = Interface::new(device, &[D::SAMPLED_IMAGE, D::SAMPLED_IMAGE, D::SAMPLER])?;
+        let figure = [D::SAMPLED_IMAGE, D::SAMPLED_IMAGE, D::SAMPLED_IMAGE, D::SAMPLER];
+        let figure = Interface::new(device, &figure, Some(&scene))?;
+        let screen = [D::UNIFORM_BUFFER, D::SAMPLED_IMAGE, D::SAMPLED_IMAGE, D::SAMPLER];
+        let screen = Interface::new(device, &screen, None)?;
         let one = vk::SampleCountFlags::TYPE_1;
 
-        let solid = |spv, input| -> Result<Solid> {
+        let solid = |spv, input, layout| -> Result<Solid> {
             let make = |vertex, color, depth, samples| {
-                create(device, scene.layout, &Spec { spv, vertex, color, input, depth, samples, blend: Blend::Replace })
+                create(device, layout, &Spec { spv, vertex, color, input, depth, samples, blend: Blend::Replace })
             };
             Ok(Solid {
                 shadow: make(c"vs_shadow", None, Depth::WriteBiased, one)?,
@@ -206,8 +238,9 @@ impl Pipelines {
             create(device, scene.layout, &spec)
         };
         Ok(Pipelines {
-            terrain: solid(TERRAIN, Input::Terrain)?,
-            models: solid(MODEL, Input::Model)?,
+            terrain: solid(TERRAIN, Input::Terrain, scene.layout)?,
+            models: solid(MODEL, Input::Model, scene.layout)?,
+            figures: solid(FIGURE, Input::Figure, figure.layout)?,
             sky: create(device, scene.layout, &sky)?,
             particles: flat(PARTICLE, HDR_FORMAT, Input::Particle, Blend::Over)?,
             marks: flat(MARK, MARKS_FORMAT, Input::Mark, Blend::Max)?,
@@ -218,12 +251,14 @@ impl Pipelines {
             tonemap: full(TONEMAP, output, Blend::Replace)?,
             ui: drawn(UI, output, Input::Ui, Blend::Over)?,
             scene,
+            figure,
             screen,
         })
     }
 
     pub fn destroy(&self, device: &ash::Device) {
-        let solids = [&self.terrain, &self.models].into_iter().flat_map(|s| [s.shadow, s.depth, s.color]);
+        let solids =
+            [&self.terrain, &self.models, &self.figures].into_iter().flat_map(|s| [s.shadow, s.depth, s.color]);
         let rest = [
             self.sky,
             self.particles,
@@ -240,6 +275,7 @@ impl Pipelines {
             unsafe { device.destroy_pipeline(pipeline, None) };
         }
         self.scene.destroy(device);
+        self.figure.destroy(device);
         self.screen.destroy(device);
     }
 }
@@ -275,6 +311,10 @@ fn create(device: &ash::Device, layout: vk::PipelineLayout, spec: &Spec) -> Resu
             binding(size_of::<ModelVertex>(), Rate::VERTEX, used(&MODEL_VERTEX, 1));
             binding(size_of::<ModelInstance>(), Rate::INSTANCE, used(&MODEL_INSTANCE, 3));
         }
+        Input::Figure => {
+            binding(size_of::<FigureVertex>(), Rate::VERTEX, used(&FIGURE_VERTEX, 4));
+            binding(size_of::<FigureInstance>(), Rate::INSTANCE, used(&FIGURE_INSTANCE, 2));
+        }
         Input::Particle => binding(size_of::<Particle>(), Rate::INSTANCE, &PARTICLE_INSTANCE),
         Input::Mark => binding(size_of::<Mark>(), Rate::INSTANCE, &MARK_INSTANCE),
         Input::Ui => binding(size_of::<im_ui::Vertex>(), Rate::VERTEX, &UI_VERTEX),
@@ -285,7 +325,7 @@ fn create(device: &ash::Device, layout: vk::PipelineLayout, spec: &Spec) -> Resu
     let input_assembly =
         vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
     let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-    let solid = matches!(spec.input, Input::Terrain | Input::Model);
+    let solid = matches!(spec.input, Input::Terrain | Input::Model | Input::Figure);
     let mut raster = vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::FILL)
         .cull_mode(if solid { vk::CullModeFlags::BACK } else { vk::CullModeFlags::NONE })

@@ -11,6 +11,7 @@
 
 mod context;
 mod effects;
+mod figure;
 pub mod graph;
 pub mod mesh;
 mod pipeline;
@@ -23,9 +24,11 @@ mod timing;
 mod ui;
 
 pub use effects::{Light, Mark, Particle};
+pub use figure::{Figure, FigureCopy, FigureMesh, FigureVertex};
 pub use mesh::{DrawList, MeshData, ModelInstance, ModelMesh, ModelVertex, Vertex};
 pub use renderer::{EguiFrame, Renderer, SceneView, Target, UiFrame};
 pub use timing::PassTime;
 
 /// The egui version the renderer draws, re-exported so the client uses the same one.
 pub use egui;
+pub use im_ui::Texture;

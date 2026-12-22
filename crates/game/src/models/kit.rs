@@ -1,5 +1,4 @@
-//! The parts every model is built from: bevelled plates and turned shapes,
-//! like the pieces of a tabletop miniature.
+//! The parts every model is built from: bevelled plates and turned shapes.
 //!
 //! Models stand on y = 0 and face +z. Every edge is bevelled, because it is
 //! the bevels that catch the light and show worn metal at game distance.

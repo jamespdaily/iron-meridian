@@ -1,6 +1,7 @@
 //! CPU-side mesh data, built here and uploaded once by the renderer.
 
 use crate::effects::{Light, Mark, Particle};
+use crate::figure::{FigureCopy, FigureList};
 use bytemuck::{Pod, Zeroable};
 use glam::{Affine3A, Mat4, Vec3};
 
@@ -81,12 +82,14 @@ pub struct DrawList {
     /// `clear` leaves them, so none is lost if a frame is skipped.
     pub marks: Vec<Mark>,
     by_model: Vec<Vec<ModelInstance>>,
+    pub(crate) figures: FigureList,
 }
 
 impl DrawList {
     /// Empties the list, keeping its memory for the next frame.
     pub fn clear(&mut self) {
         self.by_model.iter_mut().for_each(Vec::clear);
+        self.figures.clear();
         self.particles.clear();
         self.lights.clear();
     }
@@ -100,14 +103,25 @@ impl DrawList {
         self.by_model[model].push(instance);
     }
 
+    /// Adds a copy of the figure at `figure` in the list the renderer was given.
+    /// `bones` take each of its bones from where it was built to where it is.
+    pub fn push_figure(&mut self, figure: u32, copy: FigureCopy, bones: &[Affine3A]) {
+        self.figures.push(figure as usize, copy, bones);
+    }
+
+    /// How many copies of a figure there are, and where.
+    pub fn figures(&self, figure: u32) -> impl Iterator<Item = &FigureCopy> {
+        self.figures.copies.get(figure as usize).into_iter().flatten().map(|(copy, _)| copy)
+    }
+
     /// The copies of each model, by model number.
     pub fn by_model(&self) -> &[Vec<ModelInstance>] {
         &self.by_model
     }
 
-    /// How many copies of models there are.
+    /// How many copies of models and figures there are.
     pub fn len(&self) -> usize {
-        self.by_model.iter().map(Vec::len).sum()
+        self.by_model.iter().map(Vec::len).sum::<usize>() + self.figures.len()
     }
 
     pub fn is_empty(&self) -> bool {

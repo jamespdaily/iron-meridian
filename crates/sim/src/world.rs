@@ -28,6 +28,8 @@ pub const PLAYERS: PlayerId = 2;
 pub struct SimConfig {
     pub seed: u64,
     pub units_per_player: u32,
+    /// Tanks standing in front of each army.
+    pub tanks_per_player: u32,
     pub terrain_cells: u32,
     pub cell_size: Fixed,
     /// Give each player a base (buildings, trucks, fuel) and put deposits on the map.
@@ -37,7 +39,14 @@ pub struct SimConfig {
 impl Default for SimConfig {
     /// A 512 m map with two armies of 500: the Phase 2 test scene.
     fn default() -> Self {
-        SimConfig { seed: 1, units_per_player: 500, terrain_cells: 256, cell_size: Fixed::from_int(2), bases: false }
+        SimConfig {
+            seed: 1,
+            units_per_player: 500,
+            tanks_per_player: 0,
+            terrain_cells: 256,
+            cell_size: Fixed::from_int(2),
+            bases: false,
+        }
     }
 }
 
@@ -116,6 +125,9 @@ const SEARCH_CELL: Fixed = Fixed::from_int(8);
 
 /// Units are kept this far from the map edge.
 const EDGE_MARGIN: Fixed = Fixed::from_int(4);
+/// Gap between tanks in a starting army, and how far in front of it they stand.
+const TANK_SPACING: Fixed = Fixed::from_int(6);
+const TANKS_AHEAD: Fixed = Fixed::from_int(24);
 /// Gap between units in a starting army.
 const SPAWN_SPACING: Fixed = Fixed::from_ratio(5, 2);
 /// Gap between units in a move formation of units no bigger than a rifleman.
@@ -266,6 +278,13 @@ impl World {
                 let speed =
                     if config.bases { UnitKind::Rifleman.stats().speed } else { world.rng.range(MIN_SPEED, MAX_SPEED) };
                 world.spawn_unit(player, UnitKind::Rifleman, at, speed);
+            }
+            let ahead = if player == 0 { TANKS_AHEAD } else { -TANKS_AHEAD };
+            let count = config.tanks_per_player as usize;
+            for slot in 0..count {
+                let at = centre + FVec2::new(ahead, Fixed::ZERO) + grid_offset(slot, count, TANK_SPACING);
+                let at = world.walkable_spot(world.clamp_to_map(at));
+                world.spawn_unit(player, UnitKind::Tank, at, UnitKind::Tank.stats().speed);
             }
         }
         // Spawns moved off cliffs can land on top of each other; let them

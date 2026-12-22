@@ -12,7 +12,8 @@ const CELLS: u32 = 64;
 
 fn world(units_per_player: u32) -> World {
     let cell_size = Fixed::from_int(2);
-    let config = SimConfig { seed: 5, units_per_player, terrain_cells: CELLS, cell_size, bases: true };
+    let config =
+        SimConfig { seed: 5, units_per_player, tanks_per_player: 0, terrain_cells: CELLS, cell_size, bases: true };
     let flat = vec![Fixed::ZERO; ((CELLS + 1) * (CELLS + 1)) as usize];
     World::with_terrain(&config, Terrain::from_heights(CELLS, cell_size, flat))
 }
@@ -307,7 +308,8 @@ fn every_match_starts_with_the_whole_map_connected() {
 fn attack_moving_units_ignore_enemies_up_a_cliff() {
     // A plateau in the middle of the map, too steep to climb.
     let cell_size = Fixed::from_int(2);
-    let config = SimConfig { seed: 5, units_per_player: 1, terrain_cells: CELLS, cell_size, bases: false };
+    let config =
+        SimConfig { seed: 5, units_per_player: 1, tanks_per_player: 0, terrain_cells: CELLS, cell_size, bases: false };
     let side = CELLS + 1;
     let height = |k: u32| {
         let (x, y) = (k % side, k / side);

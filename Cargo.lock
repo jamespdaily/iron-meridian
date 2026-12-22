@@ -967,6 +967,7 @@ checksum = "627003914c6057c9c8f0832ee4f870b5a4f599d0cfa83f4072675114860cd0ff"
 dependencies = [
  "bytemuck",
  "mint",
+ "serde_core",
 ]
 
 [[package]]
@@ -1250,6 +1251,7 @@ name = "iron-meridian"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "egui-winit",
  "env_logger",
  "glam",
@@ -1259,9 +1261,12 @@ dependencies = [
  "im-render",
  "im-sim",
  "im-ui",
+ "image-webp",
  "log",
  "png",
  "profiling",
+ "ron",
+ "serde",
  "tracy-client",
  "winit",
 ]

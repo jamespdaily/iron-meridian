@@ -85,24 +85,24 @@ struct Machinery {
     refining: bool,
 }
 
-/// The game's art and sheets: beside the program when installed, in the
-/// source tree while developing.
-fn data() -> Result<PathBuf> {
+/// The game's art, models and sheets: beside the program when installed, in
+/// the source tree while developing.
+pub fn data() -> Result<PathBuf> {
     let here = std::env::current_dir().ok();
     let program = std::env::current_exe().ok();
     let source = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     for start in [here, program, source].into_iter().flatten() {
-        if let Some(found) = start.ancestors().map(|d| d.join("data/ui")).find(|d| d.is_dir()) {
+        if let Some(found) = start.ancestors().map(|d| d.join("data")).find(|d| d.join("ui").is_dir()) {
             return Ok(found);
         }
     }
-    bail!("the data/ui folder is missing: it belongs next to the program")
+    bail!("the data folder is missing: it belongs next to the program")
 }
 
 impl Front {
     pub fn new(game: &Game, stage: Stage) -> Result<Front> {
         Ok(Front {
-            ui: Ui::load(&data()?)?,
+            ui: Ui::load(&data()?.join("ui"))?,
             canvas: Canvas::default(),
             stage,
             map: Minimap::new(&game.terrain),

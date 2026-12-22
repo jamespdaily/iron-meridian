@@ -80,6 +80,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let rock_slope = vec3<f32>(crack - 0.5, (bed - 0.5) * 1.6, 0.5 - crack) * 0.7;
     let bumped = normalize(n - vec3<f32>(slope.x + rut.x, 0.0, slope.y + rut.y) * (1.0 - steep) + rock_slope * steep);
 
-    let surface = Surface(albedo, bumped, roughness, 0.0, vec3<f32>(0.0));
+    let surface = Surface(albedo, bumped, roughness, 0.0, vec3<f32>(0.0), 1.0);
     return vec4<f32>(light(surface, in.world, n, in.clip), 1.0);
 }

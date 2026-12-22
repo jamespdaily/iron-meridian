@@ -1,6 +1,6 @@
 //! Screenshots and films: the same scripted scenes, without a window.
 
-use crate::front::{Front, Stage};
+use crate::front::{self, Front, Stage};
 use crate::play::{Game, LOCAL_PLAYER, army_centre, ground};
 use crate::{Framing, Options};
 use anyhow::{Context, Result};
@@ -82,7 +82,7 @@ pub fn film(options: &Options, path: &Path) -> Result<()> {
         yaw: game.camera.yaw.to_degrees(),
     };
     let to = options.camera_to.unwrap_or(from);
-    let mut renderer = Renderer::new(Target::Offscreen { size: (w, h) }, &game.terrain.mesh(), &models::all())?;
+    let mut renderer = renderer(&game, Target::Offscreen { size: (w, h) })?;
     if let Some(front) = &front {
         renderer.load_ui(&front.ui.art)?;
     }
@@ -186,12 +186,16 @@ fn battle_screenshot(game: &mut Game, ticks: u64) {
     game.camera.focus_height = game.terrain.height_at(game.camera.focus);
 }
 
+fn renderer(game: &Game, target: Target) -> Result<Renderer> {
+    Renderer::new(target, &game.terrain.mesh(), &models::all(), &models::figures(&front::data()?)?)
+}
+
 fn render_screenshot(game: &mut Game, options: &Options, path: &Path) -> Result<()> {
     let size = Vec2::new(options.size.0 as f32, options.size.1 as f32);
     let view = game.view(size.x / size.y);
     let mut front = Front::new(game, Stage::named(options.screen.as_deref().unwrap_or("battle"))?)?;
     front.settle(game, size, options.pointer);
-    let mut renderer = Renderer::new(Target::Offscreen { size: options.size }, &game.terrain.mesh(), &models::all())?;
+    let mut renderer = renderer(game, Target::Offscreen { size: options.size })?;
     renderer.load_ui(&front.ui.art)?;
     log::info!("rendering on {}", renderer.gpu_name());
     let ctx = egui::Context::default();

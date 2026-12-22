@@ -1,7 +1,7 @@
 //! Iron Meridian.
 //!
 //! Usage:
-//!   iron-meridian [--seed N] [--units N] [--battle] [--no-ai] [--no-vsync] [--size WxH] [--debug-ui]
+//!   iron-meridian [--seed N] [--units N] [--tanks N] [--battle] [--no-ai] [--no-vsync] [--size WxH] [--debug-ui]
 //!                 [--volume 0-100] [--screen NAME]
 //!   iron-meridian --screenshot out.png [--ticks N] [--battle] [--debug-ui] [--seed N] [--units N] [--size WxH]
 //!                 [--camera X,Z,DISTANCE,YAW] [--screen NAME] [--pointer X,Y]
@@ -19,7 +19,7 @@
 //! right-click sends the selection. Esc gives up a half-given order, or pauses.
 //!
 //! A match gives each side a base, three trucks and a few riflemen; `--units`
-//! sets the riflemen. `--battle` instead starts the Phase 2 test scene: two
+//! sets the riflemen and `--tanks` adds tanks in front of them. `--battle` instead starts the Phase 2 test scene: two
 //! armies of 500 and no bases. The computer plays red, building from the
 //! start and attacking after 30 seconds, unless `--no-ai` is given.
 //! A screenshot of a match queues production and shows your base; of a
@@ -100,13 +100,14 @@ fn parse_args() -> Result<Options> {
         debug_ui: false,
         ai: true,
     };
-    let mut units = None;
+    let (mut units, mut tanks) = (None, 0);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "--seed" => o.sim.seed = value()?.parse()?,
             "--units" => units = Some(value()?.parse()?),
+            "--tanks" => tanks = value()?.parse()?,
             "--battle" => o.sim = SimConfig { seed: o.sim.seed, ..SimConfig::default() },
             "--no-vsync" => o.vsync = false,
             "--debug-ui" => o.debug_ui = true,
@@ -147,6 +148,7 @@ fn parse_args() -> Result<Options> {
     if let Some(units) = units {
         o.sim.units_per_player = units;
     }
+    o.sim.tanks_per_player = tanks;
     o.sim.cell_size = Fixed::from_int(2);
     Ok(o)
 }

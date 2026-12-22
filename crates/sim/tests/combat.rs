@@ -9,8 +9,14 @@ const CELLS: u32 = 32;
 
 /// A flat 64 m map. Player 0 spawns around x = 12.8 m, player 1 around x = 51.2 m, both at y = 32 m.
 fn world(units_per_player: u32) -> World {
-    let config =
-        SimConfig { seed: 3, units_per_player, terrain_cells: CELLS, cell_size: Fixed::from_int(2), bases: false };
+    let config = SimConfig {
+        seed: 3,
+        units_per_player,
+        tanks_per_player: 0,
+        terrain_cells: CELLS,
+        cell_size: Fixed::from_int(2),
+        bases: false,
+    };
     let side = CELLS + 1;
     World::with_terrain(
         &config,

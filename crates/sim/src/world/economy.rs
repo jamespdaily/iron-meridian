@@ -723,6 +723,7 @@ mod tests {
         let config = SimConfig {
             seed: 2,
             units_per_player: 0,
+            tanks_per_player: 0,
             terrain_cells: cells,
             cell_size: Fixed::from_int(2),
             bases: true,

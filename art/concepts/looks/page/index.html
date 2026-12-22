@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Iron Meridian four looks</title>
+<meta name="claude:search" content="Four art styles for Iron Meridian, a dieselpunk real-time strategy game, shown on the same units: a gritty realistic war look, a painted chunky fantasy look, a clean desert science-fiction look and a blend. Switch between a close view, a battle and the in-game camera height to compare them.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo+Narrow:wght@600;700&family=Archivo:wght@400;600&family=Dela+Gothic+One&display=swap">
+<style>
+:root{color-scheme:only light;--soot:#17160f;--sul:#f2c511;--news:#efe6cc}*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--soot);color:var(--news);font:17px/1.5 Archivo,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3,p{margin:0}h1,h2,h3{font-family:"Dela Gothic One",Impact,sans-serif;font-weight:400;line-height:1.08}
+.in{max-width:1240px;margin:auto}header,section{padding:clamp(28px,4vw,56px) max(5vw,16px)}
+header{background:var(--sul);color:var(--soot)}h1{font-size:clamp(32px,4.8vw,52px)}header p{max-width:66ch;margin-top:12px}
+.big{padding-top:18px}.big img{display:block;width:100%;aspect-ratio:16/9;object-fit:cover;background:#000}
+.row{display:grid;gap:6px;margin-bottom:6px}#sh{grid-template-columns:repeat(3,minmax(0,1fr))}#lk{grid-template-columns:repeat(4,minmax(0,1fr));margin:6px 0 0}
+button{min-height:48px;border:0;background:#37342a;color:var(--news);font:700 17px/1.15 "Archivo Narrow",sans-serif;padding:8px;cursor:pointer}button[aria-pressed=true]{background:var(--sul);color:var(--soot)}button:focus-visible{outline:3px solid #fff;outline-offset:2px}
+.say{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:10px 32px;margin-top:20px;min-height:190px}.say h2{font-size:28px;color:var(--sul)}
+dl{margin:0;display:grid;grid-template-columns:6.5em minmax(0,1fr);gap:8px 12px}dt{font-weight:600}dd{margin:0}
+.all{background:var(--news);color:var(--soot)}.g{display:grid;grid-template-columns:1fr 1fr;gap:28px 20px;margin-top:24px}.g img{display:block;width:100%;aspect-ratio:16/9;object-fit:cover}.g h3{font-size:22px;margin-top:10px}figure{margin:0}
+.all h2,.rec h2{font-size:clamp(28px,4vw,44px)}.rec{background:var(--sul);color:var(--soot)}.rec p{max-width:66ch;margin-top:14px}
+@media(max-width:640px){#lk,.g,.say{grid-template-columns:minmax(0,1fr)}#lk{grid-template-columns:1fr 1fr}.say{min-height:430px;align-content:start}dl{grid-template-columns:minmax(0,1fr);gap:2px}dd{margin-bottom:8px}}
+</style></head><body>
+<header><div class="in"><h1>Same units, four looks</h1><p>Pick a view, then switch between looks. The shapes, surfaces and light all change, not just the colours. These are target pictures made in Blender, not the game running. The models are quick stand-ins, so judge the style and not the finish: the real ones would carry far more detail.</p></div></header>
+<section class="big"><div class="in"><div class="row" id="sh"></div><img id="pic" alt=""><div class="row" id="lk"></div><div class="say" id="say" aria-live="polite"></div></div></section>
+<section class="all"><div class="in"><h2>All four from the game camera</h2><p style="max-width:66ch;margin-top:12px">This is the view you'd have for nearly the whole match, so it matters most. Check how quickly you can tell what's what.</p><div class="g" id="g"></div></div></section>
+<section class="rec"><div class="in"><h2>My pick is the blend</h2><p>It has the real metal, mud and light of Company of Heroes 3, with Warcraft's habit of making the important parts bigger. That helps you tell units apart from high up, and it still looks modern close by. It also gets the most out of your 4090, because ray-traced light shows up best on realistic surfaces.</p><p>I'd borrow one thing from Homeworld too: huge old machines on the horizon, so every map has something to look at.</p></div></section>
+<script>{const $=i=>document.getElementById(i);
+const L=[['grit','War-worn','Like Company of Heroes 3',['Real proportions, dull paint, heavy mud and an overcast sky.','Weight and danger. A tank feels like a tank.','The sides look more alike from above, and it\'s the most detail work per unit. The strange machines have to work harder to fit in.']],
+['paint','Painted','A modern Warcraft 3',['Big heads, hands and guns. Brush strokes instead of real metal, bright grass, and a light line on every edge.','The easiest to read, it ages well, and it\'s the quickest to make.','War feels lighter and more like a storybook. Ray tracing adds the least here.']],
+['clean','Desert machines','Like Homeworld: Deserts of Kharak',['Long, low hulls with panels and blocks of colour. Empty land, low sun and something enormous in the distance.','Scale and mood. It looks like nothing else in the genre.','Large panels can work like camouflage. It pulls dieselpunk towards science fiction, and the soldiers look tiny in it.']],
+['blend','The blend','War-worn surfaces, Warcraft shapes',['Real metal and mud, but guns, turrets and helmets are larger than life, and the colours are stronger.','Modern close up and clear from above.','It\'s a balance, so it needs a written guide on how far to push the shapes. Without one, units drift apart.']]];
+const V=[['line','Close up'],['battle','In a fight'],['top','Game camera']];let l=3,v=0;
+const draw=()=>{$('pic').src=`${L[l][0]}_${V[v][0]}.jpg`;$('pic').alt=`${L[l][1]}, ${V[v][1]}`;V.forEach((_,i)=>$('v'+i).setAttribute('aria-pressed',i==v));L.forEach((_,i)=>$('l'+i).setAttribute('aria-pressed',i==l));const[,n,s,[a,b,c]]=L[l];$('say').innerHTML=`<div><h2>${n}</h2><p>${s}</p></div><dl><dt>What it is</dt><dd>${a}</dd><dt>Good at</dt><dd>${b}</dd><dt>Watch out</dt><dd>${c}</dd></dl>`};
+$('sh').innerHTML=V.map((x,i)=>`<button id="v${i}">${x[1]}</button>`).join('');$('lk').innerHTML=L.map((x,i)=>`<button id="l${i}">${x[1]}</button>`).join('');V.forEach((_,i)=>$('v'+i).onclick=()=>{v=i;draw()});L.forEach((_,i)=>$('l'+i).onclick=()=>{l=i;draw()});draw();
+$('g').innerHTML=L.map(x=>`<figure><img src="${x[0]}_top.jpg" alt="${x[1]} from the game camera"><h3>${x[1]}</h3></figure>`).join('');
+for(const x of L)for(const y of V)new Image().src=`${x[0]}_${y[0]}.jpg`}</script></body></html>

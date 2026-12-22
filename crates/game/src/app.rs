@@ -2,7 +2,7 @@
 
 use crate::Options;
 use crate::capture::draw;
-use crate::front::{Faction, Front, Stage};
+use crate::front::{self, Faction, Front, Stage};
 use crate::play::Game;
 use anyhow::Result;
 use glam::Vec2;
@@ -88,6 +88,7 @@ impl App {
             },
             &self.game.terrain.mesh(),
             &models::all(),
+            &models::figures(&front::data()?)?,
         )?;
         renderer.load_ui(&self.front.ui.art)?;
         log::info!("rendering on {}", renderer.gpu_name());

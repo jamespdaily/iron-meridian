@@ -124,19 +124,23 @@ Aim: as responsive and slick as Amplitude Studios' interfaces, adapted for an RT
 
 ## 9. Art direction
 
-- **Look: the "tabletop miniatures" style.** Chunky, slightly exaggerated models with painted-metal materials, lit by a high-end renderer, and an optional slight tilt-shift camera effect. It suits the RTS camera and forgives simple geometry.
+- **Look: real surfaces, exaggerated shapes.** Metal, mud, cloth and light are as real as we can make them. What tells a unit apart is oversized: the gun, the turret, the helmet, the exhausts. Chosen from four looks compared in `art/concepts/looks`.
+  - Exaggerate one or two things on each unit, by a quarter to a half. Everything else keeps its real proportions.
+  - Detail is made of things with a purpose: bolts hold plates, cables run to lamps, dirt gathers where it would.
+  - Not toys or tabletop pieces: no bases, no tilt-shift blur, no clean plastic.
+- **Scale comes from the horizon.** Wrecks of giant machines lie far off on every map, much bigger than anything that fights there.
 - **Readability rules** (checked by tooling):
   - every unit passes a silhouette test at game camera height
   - every unit has a team-colour mask
   - the brightness range of effects is capped so they never hide units
-- **Infantry are small and simple.** Vehicles, walkers and buildings get the detail.
+- **Infantry read by squad and outline.** Vehicles, walkers and buildings get the finest detail.
 - **Each faction's palette:** 3–5 colours plus a team-colour slot, written down in its style guide.
 
 ### Art pipeline
 1. **Historical moodboards → written style guide → Blender blockouts → AI concept passes** (blockout depth and line images fed through ControlNet in ComfyUI).
 2. **2D production made with AI** in local ComfyUI: icons, UI art, portraits, textures. A small style model (LoRA) is trained on the approved outputs so the style stays consistent.
 3. **3D production:**
-   - Units: a modular kit of about 40–60 parts per faction, with Geometry Nodes for parametric detail.
+   - Units: scripts that build each one in Blender from shared shapes and paints, then bake it down to a mesh, bones and textures (`art/figures`).
    - Props and buildings: image-to-3D, then retopology and re-baking.
    - Environment: CC0 assets (Poly Haven, ambientCG, Kenney, Quaternius).
 4. **Animation:** Mixamo or Quaternius bases for infantry. Procedural motion for vehicles (treads, suspension, recoil, turret tracking).

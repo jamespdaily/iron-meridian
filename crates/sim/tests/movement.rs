@@ -8,7 +8,14 @@ use im_sim::{Command, Order, PlayerId, SimConfig, Terrain, World};
 const CELLS: u32 = 32;
 
 fn config(units_per_player: u32) -> SimConfig {
-    SimConfig { seed: 7, units_per_player, terrain_cells: CELLS, cell_size: Fixed::from_int(2), bases: false }
+    SimConfig {
+        seed: 7,
+        units_per_player,
+        tanks_per_player: 0,
+        terrain_cells: CELLS,
+        cell_size: Fixed::from_int(2),
+        bases: false,
+    }
 }
 
 /// Flat 64 m terrain with the corners `raise` lifts 10 m up.
