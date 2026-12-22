@@ -4,7 +4,7 @@ use im_core::{FVec2, Fixed};
 use im_ecs::Entity;
 use im_sim::ai::PushAi;
 use im_sim::{
-    BuildingKind, Command, Job, LOAD_TICKS, Order, PlayerId, QUEUE_LIMIT, START_FUEL, START_TRUCKS, SUPPLY_CAP,
+    BASE_SUPPLY, BuildingKind, Command, Job, LOAD_TICKS, Order, PlayerId, QUEUE_LIMIT, START_FUEL, START_TRUCKS,
     SimConfig, Terrain, UnitKind, World,
 };
 
@@ -180,14 +180,14 @@ fn cancelling_refunds_the_last_unit_queued() {
 
 #[test]
 fn a_full_army_holds_finished_units_until_there_is_room() {
-    let mut w = world(SUPPLY_CAP - START_TRUCKS);
-    assert_eq!(w.supply_used(0), SUPPLY_CAP);
+    let mut w = world(BASE_SUPPLY - START_TRUCKS);
+    assert_eq!(w.supply_used(0), BASE_SUPPLY);
     let factory = building(&w, 0, BuildingKind::Factory);
     order(&mut w, 0, Order::Produce { building: factory, kind: UnitKind::Rifleman });
     let build = UnitKind::Rifleman.stats().build_ticks;
     run(&mut w, build + 20);
     assert_eq!(w.building(factory).unwrap().progress, build, "finished but waiting");
-    assert_eq!(w.supply_used(0), SUPPLY_CAP);
+    assert_eq!(w.supply_used(0), BASE_SUPPLY);
     // Losing a unit frees room.
     let truck = units_of(&w, 0, UnitKind::Truck)[0];
     let enemy = units_of(&w, 1, UnitKind::Rifleman);

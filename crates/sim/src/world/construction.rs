@@ -27,9 +27,11 @@ pub enum Refusal {
     NotEnoughFuel,
     /// A cliff, another building or the map edge is in the way.
     Blocked,
+    /// It would close a gap between two obstacles, and could seal someone in.
+    ClosesGap,
     /// Too far from the player's other buildings.
     TooFar,
-    /// A unit, a door, a rally point or a deposit is in the way.
+    /// A unit, a door, a rally point, a deposit or a capture point is in the way.
     Occupied,
 }
 
@@ -39,6 +41,7 @@ impl Refusal {
             Refusal::NotBuildable => "Can't build that",
             Refusal::NotEnoughFuel => "Not enough fuel",
             Refusal::Blocked => "Needs clear, level ground",
+            Refusal::ClosesGap => "Would block the way through",
             Refusal::TooFar => "Too far from your buildings",
             Refusal::Occupied => "Something is in the way",
         }
@@ -67,11 +70,15 @@ impl World {
         if !near {
             return Err(Refusal::TooFar);
         }
+        if self.closes_gap((i0, j0), n) {
+            return Err(Refusal::ClosesGap);
+        }
         let half = self.nav_cell_size() * Fixed::from_ratio(n as i32, 2) + CLEARANCE;
         let covers = |p: FVec2| (p.x - centre.x).abs() < half && (p.y - centre.y).abs() < half;
         let occupied = self.positions.iter().any(|(_, p)| covers(*p))
             || self.buildings.iter().any(|(_, b)| covers(b.dock) || covers(b.rally))
-            || self.deposits.iter().any(|(_, d)| covers(d.at));
+            || self.deposits.iter().any(|(_, d)| covers(d.at))
+            || self.points.iter().any(|(_, p)| covers(p.at));
         if occupied {
             return Err(Refusal::Occupied);
         }
@@ -79,6 +86,24 @@ impl World {
             return Err(Refusal::NotEnoughFuel);
         }
         Ok(centre)
+    }
+
+    /// Whether blocking the `n`×`n` footprint at `(i0, j0)` could cut the map
+    /// in two. If the open cells around it form one unbroken run, any path
+    /// through the footprint can go along that run instead, so it can't. With
+    /// more than one run it might, and a cheap no beats searching the map.
+    fn closes_gap(&self, (i0, j0): (u32, u32), n: u32) -> bool {
+        let cells = self.nav.cells();
+        let (left, top, right, bottom) = (i0 - 1, j0 - 1, i0 + n, j0 + n);
+        let ring: Vec<bool> = (left..right)
+            .map(|i| (i, top))
+            .chain((top..bottom).map(|j| (right, j)))
+            .chain((left + 1..=right).rev().map(|i| (i, bottom)))
+            .chain((top + 1..=bottom).rev().map(|j| (left, j)))
+            .map(|(i, j)| !self.nav.is_blocked(j * cells + i))
+            .collect();
+        let runs = (0..ring.len()).filter(|&k| ring[k] && !ring[(k + ring.len() - 1) % ring.len()]).count();
+        runs > 1
     }
 
     /// Carries out a build order, ignoring one [`World::can_place`] refuses.
@@ -90,11 +115,34 @@ impl World {
         self.finish_building(player, kind, origin, centre, 0);
     }
 
+    /// Removes a destroyed building and opens its ground. Its queue and crude
+    /// are lost with it.
+    pub(super) fn destroy_building(&mut self, e: Entity) {
+        let Some(b) = self.buildings.remove(e) else { return };
+        self.owners.remove(e);
+        self.entities.despawn(e);
+        let (n, cells) = (b.kind.footprint(), self.nav.cells());
+        for j in b.origin.1..b.origin.1 + n {
+            for i in b.origin.0..b.origin.0 + n {
+                self.nav.unblock(j * cells + i);
+            }
+        }
+        self.drop_unused_fields();
+        self.stale_fields = self.fields.keys().copied().collect();
+    }
+
+    /// `player`'s headquarters, while it stands.
+    pub fn hq(&self, player: PlayerId) -> Option<Entity> {
+        self.entities
+            .iter()
+            .find(|e| self.buildings.get(*e).is_some_and(|b| b.owner == player && b.kind == BuildingKind::Hq))
+    }
+
     /// Advances every site by a tick.
     pub(super) fn construct(&mut self) {
         for (_, b) in self.buildings.iter_mut() {
             if !b.is_complete() {
-                b.built += 1;
+                b.raise();
             }
         }
     }
@@ -130,11 +178,7 @@ impl World {
             (zero, -one),
             (DIAGONAL, -DIAGONAL),
         ];
-        let hq: Entity = self
-            .entities
-            .iter()
-            .find(|e| self.buildings.get(*e).is_some_and(|b| b.owner == player && b.kind == BuildingKind::Hq))?;
-        let home = self.buildings.get(hq)?.centre;
+        let home = self.buildings.get(self.hq(player)?)?.centre;
         (3..=8).map(|ring| Fixed::from_int(ring * 4)).find_map(|radius| {
             directions
                 .iter()

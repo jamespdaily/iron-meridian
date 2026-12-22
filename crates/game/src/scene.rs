@@ -3,7 +3,7 @@
 use glam::{Vec2, Vec3};
 use im_ecs::Entity;
 use im_render::{MeshData, UnitInstance, mesh};
-use im_sim::{BuildingKind, BuildingView, Snapshot, Terrain};
+use im_sim::{BuildingKind, BuildingView, PlayerId, Snapshot, Terrain};
 
 /// Placeholder army colours by owner (linear RGB): olive drab, oxide red.
 const OWNER_COLORS: [[f32; 3]; 2] = [[0.09, 0.11, 0.04], [0.3, 0.035, 0.02]];
@@ -20,6 +20,9 @@ const GHOST_COLORS: [[f32; 3]; 2] = [[0.08, 0.5, 0.12], [0.6, 0.05, 0.03]];
 /// Crude deposits: a dark slick of oil.
 const DEPOSIT_COLOR: [f32; 3] = [0.012, 0.01, 0.008];
 const DEPOSIT_SIZE: f32 = 3.0;
+/// The marker at the middle of a capture point nobody holds, and its size.
+const NEUTRAL_COLOR: [f32; 3] = [0.3, 0.3, 0.28];
+const MARKER_SIZE: f32 = 1.6;
 
 /// The terrain as floats, for rendering and mouse picking.
 pub struct TerrainView {
@@ -110,10 +113,14 @@ pub fn interpolate(
     }
 }
 
+/// How far a building's roof stands above its centre on the ground.
+fn building_top(size: f32, built: f32) -> f32 {
+    size * (1.0 - BUILDING_SINK) * (SITE_START + (1.0 - SITE_START) * built)
+}
+
 /// A building's cube, standing `built` (0..=1) of its full height out of the ground.
 fn building_cube([x, y, z]: [f32; 3], size: f32, built: f32, c: [f32; 3]) -> UnitInstance {
-    let shown = SITE_START + (1.0 - SITE_START) * built;
-    let top = size * (1.0 - BUILDING_SINK) * shown;
+    let top = building_top(size, built);
     UnitInstance { centre: [x, y + top - size / 2.0, z], size, color: [c[0], c[1], c[2], 1.0] }
 }
 
@@ -123,7 +130,21 @@ pub fn ghost(kind: BuildingKind, cell_size: f32, at: [f32; 3], allowed: bool) ->
     building_cube(at, kind.footprint() as f32 * cell_size, 1.0, color)
 }
 
-/// Appends buildings and crude deposits, which never move, after the units.
+/// Points around a circle of `radius` metres on the ground, starting north and
+/// going clockwise, covering `share` (0..=1) of it.
+pub fn ground_arc(terrain: &TerrainView, centre: Vec2, radius: f32, share: f32) -> Vec<Vec3> {
+    const STEPS: f32 = 48.0;
+    let steps = (STEPS * share).ceil() as u32;
+    (0..=steps)
+        .map(|k| {
+            let turn = (k as f32 / STEPS).min(share) * std::f32::consts::TAU;
+            let p = centre + radius * Vec2::new(turn.sin(), -turn.cos());
+            Vec3::new(p.x, terrain.height_at(p) + 0.2, p.y)
+        })
+        .collect()
+}
+
+/// Appends buildings, crude deposits and capture point markers after the units.
 pub fn push_structures(cur: &Snapshot, selected: impl Fn(Entity) -> bool, out: &mut Vec<UnitInstance>) {
     for b in &cur.buildings {
         let c = if selected(b.entity) {
@@ -142,14 +163,29 @@ pub fn push_structures(cur: &Snapshot, selected: impl Fn(Entity) -> bool, out: &
             color: [c[0], c[1], c[2], 1.0],
         });
     }
+    let shade = |owner: PlayerId| OWNER_COLORS[owner as usize % OWNER_COLORS.len()].map(|v| v * BUILDING_TINT);
+    for p in &cur.points {
+        let [x, y, z] = p.position;
+        let c = p.owner.map_or(NEUTRAL_COLOR, shade);
+        let centre = [x, y + MARKER_SIZE / 2.0, z];
+        out.push(UnitInstance { centre, size: MARKER_SIZE, color: [c[0], c[1], c[2], 1.0] });
+    }
 }
 
-/// The building whose footprint covers ground point `p` (x, z).
-pub fn building_at(snapshot: &Snapshot, p: Vec2) -> Option<&BuildingView> {
-    snapshot.buildings.iter().find(|b| {
+/// The first building a ray meets, as drawn: walls and roof, not just the
+/// ground under it. `dir` need not be a unit vector.
+pub fn building_hit(snapshot: &Snapshot, origin: Vec3, dir: Vec3) -> Option<&BuildingView> {
+    let hits = snapshot.buildings.iter().filter_map(|b| {
+        let centre = Vec3::from(b.centre);
         let half = b.size / 2.0;
-        (p.x - b.centre[0]).abs() <= half && (p.y - b.centre[2]).abs() <= half
-    })
+        let low = centre - Vec3::new(half, half, half);
+        let high = centre + Vec3::new(half, building_top(b.size, b.built), half);
+        // Where the ray is inside all three pairs of faces at once.
+        let (a, c) = ((low - origin) / dir, (high - origin) / dir);
+        let (enter, leave) = (a.min(c).max_element(), a.max(c).min_element());
+        (enter <= leave && leave >= 0.0).then_some((enter, b))
+    });
+    hits.min_by(|(a, _), (b, _)| a.total_cmp(b)).map(|(_, b)| b)
 }
 
 #[cfg(test)]
@@ -240,17 +276,29 @@ mod tests {
             built: 1.0,
             rally: [x, 2.0, 20.0],
             crude: 0,
+            health: 1.0,
         };
         Snapshot { buildings: vec![building(4, 0, 10.0), building(5, 1, 40.0)], ..Snapshot::default() }
     }
 
     #[test]
-    fn a_point_picks_the_building_whose_footprint_covers_it() {
-        let s = base();
-        assert_eq!(building_at(&s, Vec2::new(13.9, 6.1)).map(|b| b.owner), Some(0));
-        assert_eq!(building_at(&s, Vec2::new(40.0, 10.0)).map(|b| b.owner), Some(1));
-        assert_eq!(building_at(&s, Vec2::new(25.0, 10.0)), None);
-        assert_eq!(building_at(&s, Vec2::new(10.0, 14.5)), None);
+    fn a_ray_picks_the_first_building_it_meets() {
+        let mut s = base();
+        // The cubes stand at x = 10 and 40, 8 m wide, their roofs 5.2 m above y = 2.
+        let hit = |s: &Snapshot, from: Vec3, to: Vec3| building_hit(s, from, to - from).map(|b| b.owner);
+        let above = |x: f32, z: f32| (Vec3::new(x, 50.0, z), Vec3::new(x, 0.0, z));
+        let (from, to) = above(13.9, 6.1);
+        assert_eq!(hit(&s, from, to), Some(0));
+        let (from, to) = above(25.0, 10.0);
+        assert_eq!(hit(&s, from, to), None);
+        // Over the front edge of the roof, with the ground behind it under the cursor.
+        assert_eq!(hit(&s, Vec3::new(10.0, 12.0, 24.0), Vec3::new(10.0, 6.5, 10.0)), Some(0));
+        // Along the row, the nearer one; and none behind the camera.
+        assert_eq!(hit(&s, Vec3::new(60.0, 4.0, 10.0), Vec3::new(0.0, 4.0, 10.0)), Some(1));
+        assert_eq!(hit(&s, Vec3::new(60.0, 4.0, 10.0), Vec3::new(90.0, 4.0, 10.0)), None);
+        // A site that has barely risen is as low as it looks.
+        s.buildings[0].built = 0.0;
+        assert_eq!(hit(&s, Vec3::new(10.0, 6.5, 24.0), Vec3::new(10.0, 6.0, 10.0)), None);
     }
 
     #[test]
@@ -261,6 +309,21 @@ mod tests {
         assert!(out[0].centre[1] < 2.0 + 8.0 / 2.0, "sunk into the ground");
         assert_eq!(out[0].color[..3], OWNER_COLORS[0].map(|v| v * BUILDING_TINT));
         assert_eq!(out[1].color[..3], SELECTED_COLOR);
+    }
+
+    #[test]
+    fn an_arc_covers_its_share_of_the_ring_and_follows_the_ground() {
+        let w = world();
+        let t = view(&w);
+        let centre = Vec2::new(30.0, 30.0);
+        let full = ground_arc(&t, centre, 10.0, 1.0);
+        assert!((full[0] - full[full.len() - 1]).length() < 1e-3, "a full ring closes");
+        let quarter = ground_arc(&t, centre, 10.0, 0.25);
+        let end = quarter[quarter.len() - 1];
+        assert!((Vec2::new(end.x, end.z) - Vec2::new(40.0, 30.0)).length() < 1e-3, "a quarter turn ends east: {end}");
+        for p in full {
+            assert!((p.y - 0.2 - t.height_at(Vec2::new(p.x, p.z))).abs() < 1e-4);
+        }
     }
 
     #[test]

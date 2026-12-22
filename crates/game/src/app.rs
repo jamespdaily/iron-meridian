@@ -7,13 +7,13 @@ use im_ecs::Entity;
 use im_game::camera::RtsCamera;
 use im_game::clock::SimClock;
 use im_game::debug_ui::{DebugAction, DebugInfo, DebugPanel, HISTORY};
-use im_game::scene::{TerrainView, building_at, ghost, interpolate, push_structures};
+use im_game::scene::{TerrainView, building_hit, ghost, ground_arc, interpolate, push_structures};
 use im_game::selection::{self, Selection};
 use im_render::{Renderer, SceneView, Target, UiFrame, UnitInstance, egui};
 use im_sim::ai::PushAi;
 use im_sim::{
-    BuildingKind, BuildingView, Command, CommandSchedule, INPUT_DELAY_TICKS, Order, PlayerId, QUEUE_LIMIT, Refusal,
-    SUPPLY_CAP, Snapshot, UnitKind, World,
+    BuildingKind, BuildingView, CAPTURE_RADIUS, Command, CommandSchedule, INPUT_DELAY_TICKS, Order, PlayerId,
+    QUEUE_LIMIT, Refusal, Snapshot, UnitKind, World,
 };
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -43,6 +43,10 @@ const AI_PLAYER: PlayerId = 1;
 /// Health bar size in points, and how far above a unit's centre it floats, in metres.
 const HEALTH_BAR: egui::Vec2 = egui::vec2(14.0, 2.5);
 const HEALTH_BAR_LIFT: f32 = 1.4;
+const BUILDING_BAR: egui::Vec2 = egui::vec2(48.0, 5.0);
+/// Capture ring colours: nobody's, ours, theirs.
+const RING_NEUTRAL: egui::Color32 = egui::Color32::from_rgb(190, 185, 170);
+const RING_OWNERS: [egui::Color32; 2] = [egui::Color32::from_rgb(200, 235, 90), egui::Color32::from_rgb(240, 85, 60)];
 /// Text colour of the placeholder HUD.
 const HUD_TEXT: egui::Color32 = egui::Color32::from_rgb(230, 205, 140);
 
@@ -202,10 +206,21 @@ impl Game {
         self.units_on_screen(size, |owner| owner == LOCAL_PLAYER)
     }
 
+    /// The ray through pixel `at` on a `size` screen.
+    fn ray_at(&self, at: Vec2, size: Vec2) -> (Vec3, Vec3) {
+        let ndc = Vec2::new(2.0 * at.x / size.x - 1.0, 1.0 - 2.0 * at.y / size.y);
+        self.camera.ray(ndc, size.x / size.y)
+    }
+
+    /// The building drawn under pixel `at` on a `size` screen.
+    fn building_under(&self, at: Vec2, size: Vec2) -> Option<&BuildingView> {
+        let (origin, dir) = self.ray_at(at, size);
+        building_hit(&self.cur, origin, dir)
+    }
+
     /// The ground point under pixel `at` on a `size` screen, in simulation numbers.
     fn ground_at(&self, at: Vec2, size: Vec2) -> Option<im_core::FVec2> {
-        let ndc = Vec2::new(2.0 * at.x / size.x - 1.0, 1.0 - 2.0 * at.y / size.y);
-        let (origin, dir) = self.camera.ray(ndc, size.x / size.y);
+        let (origin, dir) = self.ray_at(at, size);
         let hit = self.terrain.raycast(origin, dir, 4.0 * self.terrain.size())?;
         Some(im_core::FVec2::new(fixed_from_f32(hit.x), fixed_from_f32(hit.y)))
     }
@@ -257,7 +272,7 @@ impl Game {
     }
 
     /// Right click: a selected building's rally point goes there; selected
-    /// units attack the enemy under the cursor or move to the ground there.
+    /// units attack the enemy unit or building under the cursor, or move there.
     fn order_at(&mut self, at: Vec2, size: Vec2) {
         if self.selection.is_empty() {
             return;
@@ -277,6 +292,9 @@ impl Game {
         let enemies = self.units_on_screen(size, |owner| owner != LOCAL_PLAYER);
         if let Some(target) = selection::nearest(enemies, at, PICK_RADIUS) {
             self.issue(Order::Attack { units, target });
+        } else if let Some(target) = self.building_under(at, size).filter(|b| b.owner != LOCAL_PLAYER).map(|b| b.entity)
+        {
+            self.issue(Order::Attack { units, target });
         } else if let Some(target) = ground {
             self.issue(Order::MoveTo { units, target });
         }
@@ -291,25 +309,51 @@ impl Game {
         }
     }
 
-    /// Health bars over damaged units, tracers for this tick's shots, and the
+    /// Capture rings, health bars over damaged units and buildings, tracers for this tick's shots, and the
     /// end-of-match banner. Positions use the instances drawn this frame.
     fn draw_overlay(&self, ctx: &egui::Context, size: Vec2) {
         let ppp = ctx.pixels_per_point();
         let painter = ctx.layer_painter(egui::LayerId::background());
         let to_points = |p: Vec2| egui::pos2(p.x / ppp, p.y / ppp);
-        for (u, i) in self.cur.units.iter().zip(&self.instances) {
-            if u.health >= 1.0 {
+        for p in &self.cur.points {
+            let centre = Vec2::new(p.position[0], p.position[2]);
+            let ring = |share: f32, stroke: egui::Stroke| {
+                let arc = ground_arc(&self.terrain, centre, CAPTURE_RADIUS.to_f32(), share);
+                for pair in arc.windows(2) {
+                    if let (Some(a), Some(b)) = (self.camera.project(pair[0], size), self.camera.project(pair[1], size))
+                    {
+                        painter.line_segment([to_points(a), to_points(b)], stroke);
+                    }
+                }
+            };
+            let colour = |side: PlayerId| RING_OWNERS[side as usize % RING_OWNERS.len()];
+            let base = p.owner.map_or(RING_NEUTRAL, colour);
+            ring(1.0, egui::Stroke::new(2.5, base));
+            // While it changes hands, how firm the current grip is.
+            if let Some(side) = p.side.filter(|_| p.grip < 1.0) {
+                ring(p.grip, egui::Stroke::new(5.0, colour(side)));
+            }
+        }
+        let units = self
+            .cur
+            .units
+            .iter()
+            .zip(&self.instances)
+            .map(|(u, i)| (u.health, Vec3::from(i.centre) + Vec3::Y * HEALTH_BAR_LIFT, HEALTH_BAR));
+        let buildings =
+            self.cur.buildings.iter().map(|b| (b.health, Vec3::from(b.centre) + Vec3::Y * b.size * 0.9, BUILDING_BAR));
+        for (health, above, bar) in units.chain(buildings) {
+            if health >= 1.0 {
                 continue;
             }
-            let above = Vec3::from(i.centre) + Vec3::Y * HEALTH_BAR_LIFT;
             let Some(at) = self.camera.project(above, size) else { continue };
-            let rect = egui::Rect::from_center_size(to_points(at), HEALTH_BAR);
+            let rect = egui::Rect::from_center_size(to_points(at), bar);
             painter.rect_filled(rect, 0.0, egui::Color32::from_black_alpha(160));
             let mut fill = rect;
-            fill.set_width(rect.width() * u.health.clamp(0.0, 1.0));
-            let colour = if u.health > 0.5 {
+            fill.set_width(rect.width() * health.clamp(0.0, 1.0));
+            let colour = if health > 0.5 {
                 egui::Color32::from_rgb(140, 190, 80)
-            } else if u.health > 0.25 {
+            } else if health > 0.25 {
                 egui::Color32::from_rgb(220, 170, 60)
             } else {
                 egui::Color32::from_rgb(210, 70, 50)
@@ -324,8 +368,12 @@ impl Game {
                 painter.line_segment([to_points(a), to_points(b)], tracer);
             }
         }
-        if let Some(winner) = self.world.winner() {
-            let text = if winner == LOCAL_PLAYER { "Victory" } else { "Defeat" };
+        if self.world.is_over() {
+            let text = match self.world.winner() {
+                Some(LOCAL_PLAYER) => "Victory",
+                Some(_) => "Defeat",
+                None => "Draw",
+            };
             egui::Area::new(egui::Id::new("match-over"))
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -80.0))
                 .show(ctx, |ui| {
@@ -335,7 +383,7 @@ impl Game {
     }
 
     /// The placeholder HUD, in egui until the game's own UI crate exists:
-    /// fuel and supply along the top, and the selected building's production
+    /// fuel, Command Points and supply along the top, and the selected building's production
     /// below, with a line to its rally point.
     fn draw_hud(&self, ctx: &egui::Context, size: Vec2) -> Vec<HudAction> {
         let mut actions = Vec::new();
@@ -348,7 +396,9 @@ impl Game {
                     ui.horizontal(|ui| {
                         ui.label(text(format!("Fuel {}", self.cur.fuel[player])));
                         ui.add_space(24.0);
-                        ui.label(text(format!("Supply {} / {SUPPLY_CAP}", self.cur.supply[player])));
+                        ui.label(text(format!("Command {}", self.cur.command[player])));
+                        ui.add_space(24.0);
+                        ui.label(text(format!("Supply {} / {}", self.cur.supply[player], self.cur.supply_cap[player])));
                     });
                 });
             },
@@ -400,9 +450,14 @@ impl Game {
                     ui.horizontal(|ui| {
                         for &kind in b.kind.produces() {
                             let stats = kind.stats();
-                            let label =
+                            let mut label =
                                 format!("{} [{}]\n{} fuel", kind.name(), key_label(production_key(kind)), stats.cost);
-                            let can = self.cur.fuel[player] >= stats.cost && b.queue.len() < QUEUE_LIMIT;
+                            if stats.command > 0 {
+                                label += &format!(", {} command", stats.command);
+                            }
+                            let can = self.cur.fuel[player] >= stats.cost
+                                && self.cur.command[player] >= stats.command
+                                && b.queue.len() < QUEUE_LIMIT;
                             let button = ui.add_enabled(can, egui::Button::new(label).min_size(egui::vec2(96.0, 40.0)));
                             if button.clicked() {
                                 actions.push(HudAction::Produce(b.entity, kind));
@@ -445,11 +500,7 @@ impl Game {
     fn select_at(&mut self, a: Vec2, b: Vec2, size: Vec2, add: bool) {
         let units = self.own_units_on_screen(size);
         if a.distance(b) < DRAG_THRESHOLD {
-            let building = || {
-                let p = self.ground_at(b, size)?;
-                let at = Vec2::new(p.x.to_f32(), p.y.to_f32());
-                building_at(&self.cur, at).filter(|b| b.owner == LOCAL_PLAYER).map(|b| b.entity)
-            };
+            let building = || self.building_under(b, size).filter(|b| b.owner == LOCAL_PLAYER).map(|b| b.entity);
             match selection::nearest(units, b, PICK_RADIUS) {
                 Some(e) => self.selection.select([e], add),
                 None => match building() {
