@@ -281,9 +281,7 @@ impl World {
                 }
             }
         }
-        for fuel in &mut self.fuel {
-            *fuel = START_FUEL;
-        }
+        self.fuel.fill(START_FUEL);
     }
 
     fn nav_cell_size(&self) -> Fixed {
