@@ -18,6 +18,7 @@ cargo run --release                 # play (vsync on)
 cargo run --release -- --no-vsync   # uncapped frame rate
 cargo run --release -- --screenshot out.png --ticks 200   # headless render to PNG
 cargo run --release -- --debug-ui   # start with the debug panel open
+cargo run --release -- --no-ai      # the red army stays put
 cargo run --release --features profile   # stream timings to Tracy
 cargo run --release -- --help
 ```
@@ -28,12 +29,13 @@ cargo run --release -- --help
 | Q / E, or middle-drag | Rotate |
 | Mouse wheel | Zoom |
 | Left-click / left-drag | Select your units (olive); Shift adds to the selection |
-| Right-click | Move the selection to that spot, in formation |
+| Right-click | Move the selection to that spot, in formation (ignoring enemies); on an enemy unit, attack it |
+| F, then left-click | Attack-move: walk there, fighting anything met on the way (right-click or Esc cancels) |
 | X | Stop the selection |
 | Ctrl+0–9 | Make the selection a control group |
 | 0–9 | Recall a control group; press twice to centre the camera on it |
 | F1 | Debug panel: frame-time graph, pause / step / speed, state hash, camera, GPU |
-| Esc | Quit |
+| Esc | Cancel attack-move, else quit |
 
 The title bar shows frame rate, frame time, simulation tick time, unit count and GPU.
 Environment: `IM_VALIDATION=1` / `0` forces Vulkan validation on or off; `RUST_LOG=debug` for more logging.

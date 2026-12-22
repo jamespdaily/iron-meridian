@@ -1,14 +1,17 @@
 //! Iron Meridian.
 //!
 //! Usage:
-//!   iron-meridian [--seed N] [--units N] [--no-vsync] [--size WxH] [--debug-ui]
+//!   iron-meridian [--seed N] [--units N] [--no-ai] [--no-vsync] [--size WxH] [--debug-ui]
 //!   iron-meridian --screenshot out.png [--ticks N] [--debug-ui] [--seed N] [--units N] [--size WxH]
 //!
 //! Controls: WASD / arrows / screen edges pan, Q/E or middle-drag rotate,
 //! mouse wheel zooms, left-click or drag selects (Shift adds), right-click
-//! moves the selection, X stops it, Ctrl+0–9 sets a control group and 0–9
+//! moves the selection or attacks the enemy under the cursor, F then
+//! left-click attack-moves, X stops, Ctrl+0–9 sets a control group and 0–9
 //! recalls it (twice to centre on it), F1 toggles the debug panel, Esc quits.
-//! `--units` is the size of each army.
+//! `--units` is the size of each army. The computer plays the red army and
+//! attacks after 30 seconds unless `--no-ai` is given. A screenshot sends
+//! your army to attack-move at the enemy, then frames both armies.
 //!
 //! Build with `--features profile` to stream timings to the Tracy profiler.
 
@@ -27,6 +30,8 @@ pub struct Options {
     pub ticks: u64,
     /// Start with the debug panel open.
     pub debug_ui: bool,
+    /// Whether the computer plays the other army.
+    pub ai: bool,
 }
 
 fn parse_args() -> Result<Options> {
@@ -37,6 +42,7 @@ fn parse_args() -> Result<Options> {
         screenshot: None,
         ticks: 100,
         debug_ui: false,
+        ai: true,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -46,6 +52,7 @@ fn parse_args() -> Result<Options> {
             "--units" => o.sim.units_per_player = value()?.parse()?,
             "--no-vsync" => o.vsync = false,
             "--debug-ui" => o.debug_ui = true,
+            "--no-ai" => o.ai = false,
             "--screenshot" => o.screenshot = Some(value()?.into()),
             "--ticks" => o.ticks = value()?.parse()?,
             "--size" => {

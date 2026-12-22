@@ -29,7 +29,7 @@ jobs:
         env:
           IM_VALIDATION: "1"
       - name: Render a screenshot of the benchmark scene
-        run: cargo run --release -- --screenshot screenshots/ci.png --size 1280x720 --ticks 200 --debug-ui
+        run: cargo run --release -- --screenshot screenshots/ci.png --size 1280x720 --ticks 1400 --debug-ui
         env:
           IM_VALIDATION: "1"
       - uses: actions/upload-artifact@v4

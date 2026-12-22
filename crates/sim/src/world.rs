@@ -1,5 +1,6 @@
 //! The simulated world and its tick.
 
+use crate::grid::CellIndex;
 use crate::nav::{FlowField, NavGrid, UNREACHABLE};
 use crate::{Command, Order, PlayerId, TICK_DT, Terrain};
 use im_core::{FVec2, Fixed, Pcg32, StateHasher};
@@ -34,6 +35,8 @@ pub struct Mover {
     pub pace: Fixed,
     /// False once the unit has arrived or been stopped.
     pub moving: bool,
+    /// Fight enemies met on the way instead of walking past them.
+    pub attack_move: bool,
     /// The flow field leading to `target`, shared by the units given the same order.
     pub field: Option<FieldId>,
     /// Whether the straight line to `target` was clear when last checked.
@@ -45,6 +48,47 @@ pub struct Mover {
 
 /// Names a flow field in the world. Ids are never reused within a match.
 pub type FieldId = u32;
+
+/// A unit's health and gun.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Soldier {
+    pub health: i32,
+    /// Ticks until the gun can fire again.
+    pub cooldown: u16,
+    pub target: Option<Entity>,
+    /// The target was given by an Attack order: chase it anywhere until it dies.
+    pub ordered: bool,
+    /// What the unit is doing about its target this tick.
+    pub stance: Stance,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stance {
+    /// No target in reach: movement carries on as ordered.
+    Free,
+    /// Target in range: stand and shoot.
+    Firing,
+    /// Target out of range: close in on its position.
+    Chasing(FVec2),
+}
+
+/// A shot fired this tick, for drawing. Hits land the tick they are fired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shot {
+    pub from: FVec2,
+    pub to: FVec2,
+}
+
+/// Placeholder rifle-squad stats until units come from data files.
+pub const MAX_HEALTH: i32 = 100;
+pub const DAMAGE: i32 = 10;
+pub const WEAPON_RANGE: Fixed = Fixed::from_int(12);
+/// Ticks between shots: one a second.
+pub const COOLDOWN: u16 = 20;
+/// How far an attack-moving unit looks for enemies to fight.
+pub const ACQUIRE_RANGE: Fixed = Fixed::from_int(20);
+/// Cell size of the grid used to find nearby enemies.
+const SEARCH_CELL: Fixed = Fixed::from_int(8);
 
 /// Units are kept this far from the map edge.
 const EDGE_MARGIN: Fixed = Fixed::from_int(4);
@@ -82,18 +126,23 @@ pub struct World {
     positions: Storage<FVec2>,
     movers: Storage<Mover>,
     owners: Storage<PlayerId>,
-    /// Scratch space for separation, kept to avoid reallocating every tick.
-    scratch: Separation,
+    soldiers: Storage<Soldier>,
+    /// Shots fired on the last tick.
+    shots: Vec<Shot>,
+    scratch: Scratch,
 }
 
-#[derive(Default)]
-struct Separation {
-    units: Vec<(Entity, FVec2)>,
-    /// Units sorted by the nav cell they stand in: cell `c` holds
-    /// `order[start[c]..start[c + 1]]`.
-    start: Vec<u32>,
-    order: Vec<u32>,
+/// Working space rebuilt every tick, kept to avoid reallocating. Not part of
+/// the world's state.
+struct Scratch {
+    /// Live units with positions, in index order, and their positions.
+    units: Vec<Entity>,
+    points: Vec<FVec2>,
     pushes: Vec<FVec2>,
+    /// Units by nav cell, for separation.
+    crowd: CellIndex,
+    /// Units by coarser cells, for finding enemies.
+    search: CellIndex,
 }
 
 impl World {
@@ -105,6 +154,15 @@ impl World {
     /// A world on the given terrain; `config`'s terrain fields are ignored.
     pub fn with_terrain(config: &SimConfig, terrain: Terrain) -> World {
         let nav = NavGrid::new(&terrain);
+        let size = terrain.size();
+        let search_side = (size / SEARCH_CELL).floor_int() as u32 + 1;
+        let scratch = Scratch {
+            units: Vec::new(),
+            points: Vec::new(),
+            pushes: Vec::new(),
+            crowd: CellIndex::new(terrain.cells(), terrain.cell_size()),
+            search: CellIndex::new(search_side, SEARCH_CELL),
+        };
         let mut world = World {
             tick: 0,
             rng: Pcg32::from_seed(config.seed),
@@ -112,13 +170,14 @@ impl World {
             nav,
             fields: BTreeMap::new(),
             next_field: 0,
-            scratch: Separation::default(),
             entities: Entities::new(),
             positions: Storage::new(),
             movers: Storage::new(),
             owners: Storage::new(),
+            soldiers: Storage::new(),
+            shots: Vec::new(),
+            scratch,
         };
-        let size = world.terrain.size();
         for player in 0..PLAYERS {
             // Armies face each other across the map: player 0 in the west, player 1 in the east.
             let x = if player == 0 { size * Fixed::from_ratio(1, 5) } else { size * Fixed::from_ratio(4, 5) };
@@ -131,6 +190,8 @@ impl World {
                 let at =
                     world.walkable_spot(world.clamp_to_map(centre + grid_offset(slot, count, SPAWN_SPACING) + jitter));
                 let speed = world.rng.range(MIN_SPEED, MAX_SPEED);
+                // Staggered so a whole army doesn't fire in one volley.
+                let cooldown = world.rng.below(COOLDOWN as u32) as u16;
                 world.positions.insert(e, at);
                 world.movers.insert(
                     e,
@@ -139,6 +200,7 @@ impl World {
                         speed,
                         pace: speed,
                         moving: false,
+                        attack_move: false,
                         field: None,
                         direct: false,
                         closest: Fixed::ZERO,
@@ -146,6 +208,10 @@ impl World {
                     },
                 );
                 world.owners.insert(e, player);
+                world.soldiers.insert(
+                    e,
+                    Soldier { health: MAX_HEALTH, cooldown, target: None, ordered: false, stance: Stance::Free },
+                );
             }
         }
         // Spawns moved off cliffs can land on top of each other; let them
@@ -180,6 +246,10 @@ impl World {
         self.entities.iter().collect()
     }
 
+    pub fn is_alive(&self, e: Entity) -> bool {
+        self.entities.is_alive(e)
+    }
+
     pub fn position(&self, e: Entity) -> Option<FVec2> {
         self.positions.get(e).copied()
     }
@@ -192,11 +262,35 @@ impl World {
         self.owners.get(e).copied()
     }
 
+    pub fn soldier(&self, e: Entity) -> Option<Soldier> {
+        self.soldiers.get(e).copied()
+    }
+
+    /// Shots fired on the last tick.
+    pub fn shots(&self) -> &[Shot] {
+        &self.shots
+    }
+
+    /// Live units `player` owns.
+    pub fn army_size(&self, player: PlayerId) -> usize {
+        self.owners.iter().filter(|(_, o)| **o == player).count()
+    }
+
+    /// The last player with an army, once every other army is gone.
+    pub fn winner(&self) -> Option<PlayerId> {
+        let mut alive = (0..PLAYERS).filter(|p| self.army_size(*p) > 0);
+        match (alive.next(), alive.next()) {
+            (Some(p), None) => Some(p),
+            _ => None,
+        }
+    }
+
     /// Advances one tick: applies `commands` in order, then runs the systems.
     pub fn step(&mut self, commands: &[Command]) {
         for command in commands {
             self.apply(command);
         }
+        self.fight();
         self.move_units();
         self.separate();
         self.tick += 1;
@@ -210,64 +304,98 @@ impl World {
             units.iter().copied().filter(|e| world.owners.get(*e) == Some(&command.player)).collect()
         };
         match &command.order {
-            Order::MoveTo { units, target } => {
-                let units = owned(self, units);
-                if units.is_empty() {
-                    return;
-                }
-                let target = self.walkable_spot(self.clamp_to_map(*target));
-                let mut field = FlowField::build(&self.nav, self.nav.cell_at(target));
-                // If the target can't be reached from where the group's first unit
-                // stands (a sealed plateau, say), go to the nearest place that can.
-                let lead = units.iter().find_map(|e| self.positions.get(*e)).map(|p| self.nav.cell_at(*p));
-                let target = match lead {
-                    Some(lead) if field.cost(lead) == UNREACHABLE => {
-                        let from_lead = FlowField::build(&self.nav, lead);
-                        let reachable = |c: u32| from_lead.cost(c) != UNREACHABLE;
-                        match self.nav.nearest(self.nav.cell_at(target), reachable) {
-                            Some(c) => {
-                                field = FlowField::build(&self.nav, c);
-                                self.nav.centre(c)
-                            }
-                            None => target,
-                        }
-                    }
-                    _ => target,
-                };
-                let id = self.next_field;
-                self.next_field += 1;
-                let pace = units.iter().filter_map(|e| self.movers.get(*e)).map(|m| m.speed).min().unwrap_or(MIN_SPEED);
-                for (slot, e) in units.iter().enumerate() {
-                    let offset = grid_offset(slot, units.len(), FORMATION_SPACING);
-                    let spot = self.formation_spot(target, offset);
-                    let Some(&here) = self.positions.get(*e) else { continue };
-                    let direct = self.nav.line_clear(here, spot);
-                    if let Some(mover) = self.movers.get_mut(*e) {
-                        *mover = Mover {
-                            target: spot,
-                            pace,
-                            moving: true,
-                            field: Some(id),
-                            direct,
-                            closest: Fixed::MAX,
-                            stalled: 0,
-                            ..*mover
-                        };
-                    }
-                }
-                self.fields.insert(id, field);
-                self.drop_unused_fields();
-            }
+            Order::MoveTo { units, target } => self.order_move(&owned(self, units), *target, false),
+            Order::AttackMove { units, target } => self.order_move(&owned(self, units), *target, true),
             Order::Stop { units } => {
                 for e in owned(self, units) {
                     let here = self.positions.get(e).copied();
                     if let (Some(mover), Some(here)) = (self.movers.get_mut(e), here) {
-                        *mover = Mover { target: here, moving: false, field: None, direct: false, ..*mover };
+                        *mover = Mover {
+                            target: here,
+                            moving: false,
+                            attack_move: false,
+                            field: None,
+                            direct: false,
+                            ..*mover
+                        };
+                    }
+                    self.drop_target(e);
+                }
+                self.drop_unused_fields();
+            }
+            Order::Attack { units, target } => {
+                let enemy = self.owners.get(*target).is_some_and(|o| *o != command.player);
+                if !enemy {
+                    return;
+                }
+                for e in owned(self, units) {
+                    if let Some(mover) = self.movers.get_mut(e) {
+                        *mover = Mover { moving: false, attack_move: false, field: None, direct: false, ..*mover };
+                    }
+                    if let Some(s) = self.soldiers.get_mut(e) {
+                        *s = Soldier { target: Some(*target), ordered: true, ..*s };
                     }
                 }
                 self.drop_unused_fields();
             }
         }
+    }
+
+    fn drop_target(&mut self, e: Entity) {
+        if let Some(s) = self.soldiers.get_mut(e) {
+            *s = Soldier { target: None, ordered: false, stance: Stance::Free, ..*s };
+        }
+    }
+
+    fn order_move(&mut self, units: &[Entity], target: FVec2, attack_move: bool) {
+        if units.is_empty() {
+            return;
+        }
+        let target = self.walkable_spot(self.clamp_to_map(target));
+        let mut field = FlowField::build(&self.nav, self.nav.cell_at(target));
+        // If the target can't be reached from where the group's first unit
+        // stands (a sealed plateau, say), go to the nearest place that can.
+        let lead = units.iter().find_map(|e| self.positions.get(*e)).map(|p| self.nav.cell_at(*p));
+        let target = match lead {
+            Some(lead) if field.cost(lead) == UNREACHABLE => {
+                let from_lead = FlowField::build(&self.nav, lead);
+                let reachable = |c: u32| from_lead.cost(c) != UNREACHABLE;
+                match self.nav.nearest(self.nav.cell_at(target), reachable) {
+                    Some(c) => {
+                        field = FlowField::build(&self.nav, c);
+                        self.nav.centre(c)
+                    }
+                    None => target,
+                }
+            }
+            _ => target,
+        };
+        let id = self.next_field;
+        self.next_field += 1;
+        let pace = units.iter().filter_map(|e| self.movers.get(*e)).map(|m| m.speed).min().unwrap_or(MIN_SPEED);
+        for (slot, e) in units.iter().enumerate() {
+            let offset = grid_offset(slot, units.len(), FORMATION_SPACING);
+            let spot = self.formation_spot(target, offset);
+            let Some(&here) = self.positions.get(*e) else { continue };
+            let direct = self.nav.line_clear(here, spot);
+            if let Some(mover) = self.movers.get_mut(*e) {
+                *mover = Mover {
+                    target: spot,
+                    pace,
+                    moving: true,
+                    attack_move,
+                    field: Some(id),
+                    direct,
+                    closest: Fixed::MAX,
+                    stalled: 0,
+                    ..*mover
+                };
+            }
+            // A new order replaces any fight the unit was in.
+            self.drop_target(*e);
+        }
+        self.fields.insert(id, field);
+        self.drop_unused_fields();
     }
 
     fn drop_unused_fields(&mut self) {
@@ -299,17 +427,124 @@ impl World {
         self.nav.nearest_walkable(cell).map_or(p, |c| self.nav.centre(c))
     }
 
-    /// Moves each moving unit one tick along its way: straight at its target
-    /// when the line is clear, otherwise down its flow field.
+    /// Lists live units and their positions in index order into the scratch space.
+    fn gather_units(&mut self) {
+        let World { entities, positions, scratch, .. } = self;
+        scratch.units.clear();
+        scratch.points.clear();
+        for e in entities.iter() {
+            if let Some(p) = positions.get(e) {
+                scratch.units.push(e);
+                scratch.points.push(*p);
+            }
+        }
+    }
+
+    /// Picks targets, fires, and removes the dead. Every unit decides from the
+    /// same positions and all hits land together, so the order units are
+    /// visited in never decides who wins a duel.
+    fn fight(&mut self) {
+        self.gather_units();
+        let World { entities, positions, owners, movers, soldiers, shots, scratch, .. } = self;
+        let Scratch { units, points, search, .. } = scratch;
+        search.rebuild(points);
+        shots.clear();
+        let mut hits: Vec<Entity> = Vec::new();
+        for (k, &e) in units.iter().enumerate() {
+            let Some(s) = soldiers.get_mut(e) else { continue };
+            let pos = points[k];
+            let me = owners.get(e).copied();
+            let mover = movers.get(e).copied();
+            let attack_move = mover.is_some_and(|m| m.moving && m.attack_move);
+            let idle = mover.is_none_or(|m| !m.moving);
+            // Idle units shoot what comes into range; attack-moving units look further.
+            let reach = if attack_move { ACQUIRE_RANGE } else { WEAPON_RANGE };
+            if let Some(t) = s.target {
+                let keep = match (positions.get(t), owners.get(t)) {
+                    (Some(tp), Some(o)) if Some(*o) != me && entities.is_alive(t) => {
+                        s.ordered || (*tp - pos).length_squared() <= reach * reach
+                    }
+                    _ => false,
+                };
+                if !keep {
+                    s.target = None;
+                    s.ordered = false;
+                }
+            }
+            if s.target.is_none() && (attack_move || idle) {
+                s.target = search
+                    .near(pos, reach)
+                    .map(|i| i as usize)
+                    .filter(|&i| owners.get(units[i]).copied() != me)
+                    .map(|i| ((points[i] - pos).length_squared(), units[i]))
+                    .filter(|(d2, _)| *d2 <= reach * reach)
+                    .min()
+                    .map(|(_, t)| t);
+            }
+            s.cooldown = s.cooldown.saturating_sub(1);
+            s.stance = match s.target.and_then(|t| Some((t, *positions.get(t)?))) {
+                None => Stance::Free,
+                Some((t, tp)) if (tp - pos).length_squared() <= WEAPON_RANGE * WEAPON_RANGE => {
+                    if s.cooldown == 0 {
+                        s.cooldown = COOLDOWN;
+                        shots.push(Shot { from: pos, to: tp });
+                        hits.push(t);
+                    }
+                    Stance::Firing
+                }
+                Some((_, tp)) if s.ordered || attack_move => Stance::Chasing(tp),
+                Some(_) => {
+                    s.target = None;
+                    Stance::Free
+                }
+            };
+        }
+        for t in hits {
+            if let Some(s) = soldiers.get_mut(t) {
+                s.health -= DAMAGE;
+            }
+        }
+        let dead: Vec<Entity> =
+            units.iter().copied().filter(|e| soldiers.get(*e).is_some_and(|s| s.health <= 0)).collect();
+        for e in &dead {
+            entities.despawn(*e);
+            positions.remove(*e);
+            movers.remove(*e);
+            owners.remove(*e);
+            soldiers.remove(*e);
+        }
+        if !dead.is_empty() {
+            self.drop_unused_fields();
+        }
+    }
+
+    /// Moves each unit one tick: closing on its target if it is chasing one,
+    /// holding still while firing, and otherwise along its ordered way, straight
+    /// at its slot when the line is clear and down its flow field when not.
     fn move_units(&mut self) {
         let bounds = self.bounds();
-        let World { movers, positions, nav, fields, tick, .. } = self;
+        let World { movers, positions, soldiers, nav, fields, tick, .. } = self;
         let mut finished = false;
         for (e, mover) in movers.iter_mut() {
+            let Some(pos) = positions.get_mut(e) else { continue };
+            match soldiers.get(e).map(|s| s.stance) {
+                Some(Stance::Firing) => continue,
+                Some(Stance::Chasing(at)) => {
+                    let to = at - *pos;
+                    let d = to.length();
+                    if d > Fixed::ZERO {
+                        let step = (mover.speed * TICK_DT).min(d);
+                        *pos = slide(nav, bounds, *pos, to * (step / d));
+                    }
+                    // Progress towards the slot starts afresh after the chase.
+                    mover.closest = Fixed::MAX;
+                    continue;
+                }
+                _ => {}
+            }
             if !mover.moving {
                 continue;
             }
-            let Some(pos) = positions.get_mut(e) else { continue };
             let step = mover.pace * TICK_DT;
             let distance = (mover.target - *pos).length();
             if distance < mover.closest {
@@ -323,7 +558,7 @@ impl World {
                 if nav.is_walkable(mover.target) {
                     *pos = mover.target;
                 }
-                *mover = Mover { moving: false, field: None, direct: false, ..*mover };
+                *mover = Mover { moving: false, attack_move: false, field: None, direct: false, ..*mover };
                 finished = true;
                 continue;
             }
@@ -332,7 +567,7 @@ impl World {
             if field.is_some_and(|f| f.cost(cell) == UNREACHABLE) {
                 // Cut off from the target, for instance in another valley from the
                 // rest of the group: give up.
-                *mover = Mover { moving: false, field: None, direct: false, ..*mover };
+                *mover = Mover { moving: false, attack_move: false, field: None, direct: false, ..*mover };
                 finished = true;
                 continue;
             }
@@ -368,70 +603,43 @@ impl World {
     /// out instead of stacking. Every pair is visited once, in index order.
     /// Returns whether any unit moved.
     fn separate(&mut self) -> bool {
+        self.gather_units();
         let bounds = self.bounds();
-        let World { entities, positions, nav, scratch, .. } = self;
-        let s = scratch;
-        s.units.clear();
-        s.units.extend(entities.iter().filter_map(|e| Some((e, *positions.get(e)?))));
-        let cells = nav.len();
-        s.start.clear();
-        s.start.resize(cells + 1, 0);
-        for (_, p) in &s.units {
-            s.start[nav.cell_at(*p) as usize + 1] += 1;
-        }
-        for c in 0..cells {
-            s.start[c + 1] += s.start[c];
-        }
-        s.order.clear();
-        s.order.resize(s.units.len(), 0);
-        let mut fill = s.start.clone();
-        for (i, (_, p)) in s.units.iter().enumerate() {
-            let c = nav.cell_at(*p) as usize;
-            s.order[fill[c] as usize] = i as u32;
-            fill[c] += 1;
-        }
-        s.pushes.clear();
-        s.pushes.resize(s.units.len(), FVec2::ZERO);
-        let n = nav.cells() as i64;
+        let World { positions, nav, scratch, .. } = self;
+        let Scratch { units, points, pushes, crowd, .. } = scratch;
+        crowd.rebuild(points);
+        pushes.clear();
+        pushes.resize(points.len(), FVec2::ZERO);
         let min_d2 = SEPARATION * SEPARATION;
-        for a in 0..s.units.len() {
-            let pa = s.units[a].1;
-            let ca = nav.cell_at(pa) as i64;
-            let (ci, cj) = (ca % n, ca / n);
-            for j in (cj - 1).max(0)..=(cj + 1).min(n - 1) {
-                for i in (ci - 1).max(0)..=(ci + 1).min(n - 1) {
-                    let c = (j * n + i) as usize;
-                    for &b in &s.order[s.start[c] as usize..s.start[c + 1] as usize] {
-                        let b = b as usize;
-                        if b <= a {
-                            continue;
-                        }
-                        let d = s.units[b].1 - pa;
-                        let d2 = d.length_squared();
-                        if d2 >= min_d2 {
-                            continue;
-                        }
-                        let dist = d2.sqrt();
-                        // Two units on the same spot split east–west.
-                        let normal = if dist > Fixed::ZERO {
-                            d * (Fixed::ONE / dist)
-                        } else {
-                            FVec2::new(Fixed::ONE, Fixed::ZERO)
-                        };
-                        let push = normal * ((SEPARATION - dist) * SEPARATION_PUSH);
-                        s.pushes[a] = s.pushes[a] - push;
-                        s.pushes[b] += push;
-                    }
+        for a in 0..points.len() {
+            let pa = points[a];
+            for b in crowd.near(pa, SEPARATION) {
+                let b = b as usize;
+                if b <= a {
+                    continue;
                 }
+                let d = points[b] - pa;
+                let d2 = d.length_squared();
+                if d2 >= min_d2 {
+                    continue;
+                }
+                let dist = d2.sqrt();
+                // Two units on the same spot split east–west.
+                let normal =
+                    if dist > Fixed::ZERO { d * (Fixed::ONE / dist) } else { FVec2::new(Fixed::ONE, Fixed::ZERO) };
+                let push = normal * ((SEPARATION - dist) * SEPARATION_PUSH);
+                pushes[a] = pushes[a] - push;
+                pushes[b] += push;
             }
         }
         let mut moved = false;
-        for (i, (e, p)) in s.units.iter().enumerate() {
-            if s.pushes[i] != FVec2::ZERO
+        for (k, e) in units.iter().enumerate() {
+            if pushes[k] != FVec2::ZERO
                 && let Some(pos) = positions.get_mut(*e)
             {
-                *pos = slide(nav, bounds, *p, s.pushes[i]);
-                moved |= *pos != *p;
+                let p = points[k];
+                *pos = slide(nav, bounds, p, pushes[k]);
+                moved |= *pos != p;
             }
         }
         moved
@@ -457,9 +665,15 @@ impl World {
         // Fields are rebuilt from their orders, so their ids say all that matters.
         h.write_u32(self.next_field);
         h.write_u64(self.entities.len() as u64);
+        let write_entity = |h: &mut StateHasher, e: Option<Entity>| match e {
+            Some(e) => {
+                h.write_u32(e.index());
+                h.write_u32(e.generation());
+            }
+            None => h.write_u32(u32::MAX),
+        };
         for e in self.entities.iter() {
-            h.write_u32(e.index());
-            h.write_u32(e.generation());
+            write_entity(&mut h, Some(e));
             if let Some(p) = self.positions.get(e) {
                 h.write_fvec2(*p);
             }
@@ -468,6 +682,7 @@ impl World {
                 h.write_fixed(m.speed);
                 h.write_fixed(m.pace);
                 h.write_u8(m.moving as u8);
+                h.write_u8(m.attack_move as u8);
                 h.write_u32(m.field.unwrap_or(FieldId::MAX));
                 h.write_u8(m.direct as u8);
                 h.write_fixed(m.closest);
@@ -475,6 +690,20 @@ impl World {
             }
             if let Some(o) = self.owners.get(e) {
                 h.write_u8(*o);
+            }
+            if let Some(s) = self.soldiers.get(e) {
+                h.write_u32(s.health as u32);
+                h.write_u32(s.cooldown as u32);
+                write_entity(&mut h, s.target);
+                h.write_u8(s.ordered as u8);
+                match s.stance {
+                    Stance::Free => h.write_u8(0),
+                    Stance::Firing => h.write_u8(1),
+                    Stance::Chasing(p) => {
+                        h.write_u8(2);
+                        h.write_fvec2(p);
+                    }
+                }
             }
         }
         h.finish()
@@ -484,16 +713,20 @@ impl World {
     pub fn snapshot(&self, out: &mut Snapshot) {
         out.tick = self.tick;
         out.units.clear();
+        let lift = |p: FVec2| [p.x.to_f32(), self.terrain.height_at(p).to_f32() + UNIT_SIZE / 2.0, p.y.to_f32()];
         for e in self.entities.iter() {
             let Some(p) = self.positions.get(e) else { continue };
-            let ground = self.terrain.height_at(*p).to_f32();
+            let health = self.soldiers.get(e).map_or(1.0, |s| s.health as f32 / MAX_HEALTH as f32);
             out.units.push(UnitView {
                 entity: e,
-                position: [p.x.to_f32(), ground + UNIT_SIZE / 2.0, p.y.to_f32()],
+                position: lift(*p),
                 size: UNIT_SIZE,
                 owner: self.owners.get(e).copied().unwrap_or(0),
+                health,
             });
         }
+        out.shots.clear();
+        out.shots.extend(self.shots.iter().map(|s| (lift(s.from), lift(s.to))));
     }
 }
 
@@ -525,12 +758,16 @@ pub struct UnitView {
     pub position: [f32; 3],
     pub size: f32,
     pub owner: PlayerId,
+    /// Remaining health, 0 to 1.
+    pub health: f32,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub tick: u64,
     pub units: Vec<UnitView>,
+    /// Shots fired this tick, muzzle to target, in world space.
+    pub shots: Vec<([f32; 3], [f32; 3])>,
 }
 
 #[cfg(test)]

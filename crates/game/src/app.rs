@@ -10,6 +10,7 @@ use im_game::debug_ui::{DebugAction, DebugInfo, DebugPanel, HISTORY};
 use im_game::scene::{TerrainView, interpolate};
 use im_game::selection::{self, Selection};
 use im_render::{Renderer, SceneView, Target, UiFrame, UnitInstance, egui};
+use im_sim::ai::PushAi;
 use im_sim::{Command, CommandSchedule, INPUT_DELAY_TICKS, Order, PlayerId, Snapshot, World};
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -34,6 +35,11 @@ const DRAG_THRESHOLD: f32 = 5.0;
 const PICK_RADIUS: f32 = 14.0;
 /// Pressing a group key twice within this long centres the camera on the group.
 const DOUBLE_TAP: Duration = Duration::from_millis(350);
+/// The computer opponent's slot.
+const AI_PLAYER: PlayerId = 1;
+/// Health bar size in points, and how far above a unit's centre it floats, in metres.
+const HEALTH_BAR: egui::Vec2 = egui::vec2(14.0, 2.5);
+const HEALTH_BAR_LIFT: f32 = 1.4;
 
 /// Everything about the running game that does not depend on the window.
 struct Game {
@@ -46,6 +52,9 @@ struct Game {
     cur: Snapshot,
     instances: Vec<UnitInstance>,
     selection: Selection,
+    ai: Option<PushAi>,
+    /// The next left click sets an attack-move destination.
+    attack_armed: bool,
     /// Where a left-button drag started and where the cursor is now, in pixels.
     drag: Option<(Vec2, Vec2)>,
     /// The last control group recalled and when, to spot a double tap.
@@ -74,6 +83,8 @@ impl Game {
             cur,
             instances: Vec::new(),
             selection: Selection::default(),
+            ai: options.ai.then(|| PushAi::new(AI_PLAYER)),
+            attack_armed: false,
             drag: None,
             last_recall: None,
             panel: DebugPanel::new(options.debug_ui),
@@ -102,6 +113,10 @@ impl Game {
 
     fn step(&mut self) {
         profiling::scope!("sim tick");
+        // The AI plays by the same rules as a person: its orders wait out the input delay.
+        if let Some(command) = self.ai.and_then(|ai| ai.think(&self.world)) {
+            self.schedule.schedule(self.world.tick() + INPUT_DELAY_TICKS, command);
+        }
         let due = self.schedule.take(self.world.tick());
         self.world.step(&due);
         std::mem::swap(&mut self.prev, &mut self.cur);
@@ -117,16 +132,94 @@ impl Game {
         self.schedule.schedule(self.world.tick() + INPUT_DELAY_TICKS, command);
     }
 
-    /// The local player's units where they were last drawn, in pixels on a
-    /// `size` screen. Instances follow the snapshot's unit order.
-    fn own_units_on_screen(&self, size: Vec2) -> Vec<(Entity, Vec2)> {
+    /// Units whose owner passes `whose`, where they were last drawn, in pixels
+    /// on a `size` screen. Instances follow the snapshot's unit order.
+    fn units_on_screen(&self, size: Vec2, whose: impl Fn(PlayerId) -> bool) -> Vec<(Entity, Vec2)> {
         self.cur
             .units
             .iter()
             .zip(&self.instances)
-            .filter(|(u, _)| u.owner == LOCAL_PLAYER)
+            .filter(|(u, _)| whose(u.owner))
             .filter_map(|(u, i)| Some((u.entity, self.camera.project(Vec3::from(i.centre), size)?)))
             .collect()
+    }
+
+    fn own_units_on_screen(&self, size: Vec2) -> Vec<(Entity, Vec2)> {
+        self.units_on_screen(size, |owner| owner == LOCAL_PLAYER)
+    }
+
+    /// The ground point under pixel `at` on a `size` screen, in simulation numbers.
+    fn ground_at(&self, at: Vec2, size: Vec2) -> Option<im_core::FVec2> {
+        let ndc = Vec2::new(2.0 * at.x / size.x - 1.0, 1.0 - 2.0 * at.y / size.y);
+        let (origin, dir) = self.camera.ray(ndc, size.x / size.y);
+        let hit = self.terrain.raycast(origin, dir, 4.0 * self.terrain.size())?;
+        Some(im_core::FVec2::new(fixed_from_f32(hit.x), fixed_from_f32(hit.y)))
+    }
+
+    /// Right click: attack the enemy under the cursor, or move to the ground there.
+    fn order_at(&mut self, at: Vec2, size: Vec2) {
+        if self.selection.is_empty() {
+            return;
+        }
+        let units = self.selection.units().to_vec();
+        let enemies = self.units_on_screen(size, |owner| owner != LOCAL_PLAYER);
+        if let Some(target) = selection::nearest(enemies, at, PICK_RADIUS) {
+            self.issue(Order::Attack { units, target });
+        } else if let Some(target) = self.ground_at(at, size) {
+            self.issue(Order::MoveTo { units, target });
+        }
+    }
+
+    /// Left click while attack-move is armed.
+    fn attack_move_at(&mut self, at: Vec2, size: Vec2) {
+        self.attack_armed = false;
+        if let (false, Some(target)) = (self.selection.is_empty(), self.ground_at(at, size)) {
+            let units = self.selection.units().to_vec();
+            self.issue(Order::AttackMove { units, target });
+        }
+    }
+
+    /// Health bars over damaged units, tracers for this tick's shots, and the
+    /// end-of-match banner. Positions use the instances drawn this frame.
+    fn draw_overlay(&self, ctx: &egui::Context, size: Vec2) {
+        let ppp = ctx.pixels_per_point();
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let to_points = |p: Vec2| egui::pos2(p.x / ppp, p.y / ppp);
+        for (u, i) in self.cur.units.iter().zip(&self.instances) {
+            if u.health >= 1.0 {
+                continue;
+            }
+            let above = Vec3::from(i.centre) + Vec3::Y * HEALTH_BAR_LIFT;
+            let Some(at) = self.camera.project(above, size) else { continue };
+            let rect = egui::Rect::from_center_size(to_points(at), HEALTH_BAR);
+            painter.rect_filled(rect, 0.0, egui::Color32::from_black_alpha(160));
+            let mut fill = rect;
+            fill.set_width(rect.width() * u.health.clamp(0.0, 1.0));
+            let colour = if u.health > 0.5 {
+                egui::Color32::from_rgb(140, 190, 80)
+            } else if u.health > 0.25 {
+                egui::Color32::from_rgb(220, 170, 60)
+            } else {
+                egui::Color32::from_rgb(210, 70, 50)
+            };
+            painter.rect_filled(fill, 0.0, colour);
+        }
+        let tracer = egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 220, 150, 170));
+        for (from, to) in &self.cur.shots {
+            if let (Some(a), Some(b)) =
+                (self.camera.project(Vec3::from(*from), size), self.camera.project(Vec3::from(*to), size))
+            {
+                painter.line_segment([to_points(a), to_points(b)], tracer);
+            }
+        }
+        if let Some(winner) = self.world.winner() {
+            let text = if winner == LOCAL_PLAYER { "Victory" } else { "Defeat" };
+            egui::Area::new(egui::Id::new("match-over"))
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -80.0))
+                .show(ctx, |ui| {
+                    ui.label(egui::RichText::new(text).size(48.0).color(egui::Color32::from_rgb(230, 200, 120)));
+                });
+        }
     }
 
     /// Selects by a click at `a` or a box from `a` to `b`.
@@ -207,10 +300,18 @@ impl Game {
         let mut actions = Vec::new();
         let output = ctx.run_ui(input, |root| {
             actions = self.panel.show(root.ctx(), &info, &self.clock, &self.camera);
+            self.draw_overlay(root.ctx(), Vec2::new(width as f32, height as f32));
             if let Some((a, b)) = self.drag
                 && a.distance(b) >= DRAG_THRESHOLD
             {
                 draw_drag_box(root.ctx(), a, b);
+            }
+            if self.attack_armed {
+                egui::Area::new(egui::Id::new("attack-armed"))
+                    .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0))
+                    .show(root.ctx(), |ui| {
+                        ui.label(egui::RichText::new("Attack-move: left-click a destination").size(18.0));
+                    });
             }
         });
         for action in actions {
@@ -240,9 +341,13 @@ fn draw_drag_box(ctx: &egui::Context, a: Vec2, b: Vec2) {
     );
 }
 
-fn draw(renderer: &mut Renderer, game: &mut Game, ctx: &egui::Context, mut output: egui::FullOutput) -> Result<()> {
-    let (width, height) = renderer.extent();
-    let view = game.view(width as f32 / height as f32);
+fn draw(
+    renderer: &mut Renderer,
+    game: &Game,
+    view: &SceneView,
+    ctx: &egui::Context,
+    mut output: egui::FullOutput,
+) -> Result<()> {
     let primitives = {
         profiling::scope!("tessellate");
         ctx.tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point)
@@ -252,7 +357,7 @@ fn draw(renderer: &mut Renderer, game: &mut Game, ctx: &egui::Context, mut outpu
         textures_delta: &mut output.textures_delta,
         pixels_per_point: output.pixels_per_point,
     };
-    renderer.render(&view, &game.instances, Some(ui))
+    renderer.render(view, &game.instances, Some(ui))
 }
 
 /// Runs `options.ticks` ticks, renders one frame offscreen and writes it as a PNG.
@@ -263,14 +368,24 @@ pub fn screenshot(options: &Options, path: &Path) -> Result<()> {
     let mut game = Game::new(options);
     let own: Vec<Entity> = game.cur.units.iter().filter(|u| u.owner == LOCAL_PLAYER).map(|u| u.entity).collect();
     game.selection.select(own.iter().copied(), false);
-    let centre = fixed_from_f32(game.terrain.size() / 2.0);
-    game.issue(Order::MoveTo { units: own, target: im_core::FVec2::new(centre, centre) });
+    let enemy = army_centre(&game.cur, |owner| owner != LOCAL_PLAYER).unwrap_or(Vec2::splat(game.terrain.size() / 2.0));
+    let target = im_core::FVec2::new(fixed_from_f32(enemy.x), fixed_from_f32(enemy.y));
+    game.issue(Order::AttackMove { units: own, target });
     for _ in 0..options.ticks {
         game.step();
     }
-    // Pull back far enough to see both armies.
-    game.camera.look_at(Vec2::splat(game.terrain.size() / 2.0));
-    game.camera.distance = 330.0;
+    // Frame both armies: between their centres, pulled back by how far apart they are.
+    let a = army_centre(&game.cur, |owner| owner == LOCAL_PLAYER);
+    let b = army_centre(&game.cur, |owner| owner != LOCAL_PLAYER);
+    let (focus, apart) = match (a, b) {
+        (Some(a), Some(b)) => ((a + b) / 2.0, a.distance(b)),
+        (Some(c), None) | (None, Some(c)) => (c, 0.0),
+        (None, None) => (Vec2::splat(game.terrain.size() / 2.0), 0.0),
+    };
+    game.camera.look_at(focus);
+    game.camera.distance = (apart * 1.1).clamp(90.0, 330.0);
+    game.camera.focus_height = game.terrain.height_at(game.camera.focus);
+    let view = game.view(options.size.0 as f32 / options.size.1 as f32);
     let mut renderer = Renderer::new(Target::Offscreen { size: options.size }, &game.terrain.mesh())?;
     log::info!("rendering on {}", renderer.gpu_name());
     let ctx = egui::Context::default();
@@ -290,7 +405,7 @@ pub fn screenshot(options: &Options, path: &Path) -> Result<()> {
     let mut deltas = std::mem::take(&mut first.textures_delta);
     deltas.append(std::mem::take(&mut output.textures_delta));
     output.textures_delta = deltas;
-    draw(&mut renderer, &mut game, &ctx, output)?;
+    draw(&mut renderer, &game, &view, &ctx, output)?;
     let pixels = renderer.read_pixels()?;
     let errors = renderer.validation_errors();
     write_png(path, options.size, &pixels)?;
@@ -419,9 +534,11 @@ impl App {
             return Ok(());
         }
         let input = r.egui_state.take_egui_input(&r.window);
+        // Interpolate first, so overlays line up with what is drawn.
+        let view = game.view(size.width as f32 / size.height as f32);
         let mut output = game.ui(&ctx, input, &r.renderer);
         r.egui_state.handle_platform_output(&r.window, std::mem::take(&mut output.platform_output));
-        draw(&mut r.renderer, game, &ctx, output)?;
+        draw(&mut r.renderer, game, &view, &ctx, output)?;
         profiling::finish_frame!();
 
         if game.frame_times.len() == HISTORY {
@@ -452,24 +569,12 @@ impl App {
         Ok(())
     }
 
-    fn order_move(&mut self) {
-        if self.game.selection.is_empty() {
-            return;
-        }
-        let Some(r) = &self.running else { return };
-        let Some(cursor) = r.cursor else { return };
+    /// The cursor in pixels and the window size, if the cursor is over the window.
+    fn cursor(&self) -> Option<(Vec2, Vec2)> {
+        let r = self.running.as_ref()?;
+        let c = r.cursor?;
         let size = r.window.inner_size();
-        let ndc = Vec2::new(
-            (2.0 * cursor.x / size.width as f64 - 1.0) as f32,
-            (1.0 - 2.0 * cursor.y / size.height as f64) as f32,
-        );
-        let aspect = size.width as f32 / size.height as f32;
-        let (origin, dir) = self.game.camera.ray(ndc, aspect);
-        if let Some(hit) = self.game.terrain.raycast(origin, dir, 4.0 * self.game.terrain.size()) {
-            let target = im_core::FVec2::new(fixed_from_f32(hit.x), fixed_from_f32(hit.y));
-            let units = self.game.selection.units().to_vec();
-            self.game.issue(Order::MoveTo { units, target });
-        }
+        Some((Vec2::new(c.x as f32, c.y as f32), Vec2::new(size.width as f32, size.height as f32)))
     }
 
     fn fail(&mut self, event_loop: &ActiveEventLoop, error: anyhow::Error) {
@@ -477,6 +582,16 @@ impl App {
         self.error = Some(error);
         event_loop.exit();
     }
+}
+
+/// Mean ground position of the units whose owner passes `whose`.
+fn army_centre(snapshot: &Snapshot, whose: impl Fn(PlayerId) -> bool) -> Option<Vec2> {
+    let (sum, n) = snapshot
+        .units
+        .iter()
+        .filter(|u| whose(u.owner))
+        .fold((Vec2::ZERO, 0.0), |(s, n), u| (s + Vec2::new(u.position[0], u.position[2]), n + 1.0));
+    (n > 0.0).then(|| sum / n)
 }
 
 /// Converts a picked ground point into the simulation's numbers. Only the
@@ -560,7 +675,9 @@ impl ApplicationHandler for App {
                 }
                 r.keys.insert(code);
                 match code {
+                    KeyCode::Escape if self.game.attack_armed => self.game.attack_armed = false,
                     KeyCode::Escape => event_loop.exit(),
+                    KeyCode::KeyF if !event.repeat && !self.game.selection.is_empty() => self.game.attack_armed = true,
                     KeyCode::F1 if !event.repeat => self.game.panel.open = !self.game.panel.open,
                     KeyCode::KeyX if !event.repeat && !self.game.selection.is_empty() => {
                         let units = self.game.selection.units().to_vec();
@@ -605,13 +722,23 @@ impl ApplicationHandler for App {
                 }
                 _ if consumed || ctx.egui_wants_pointer_input() => {}
                 (MouseButton::Middle, ElementState::Pressed) => r.rotating_from = r.cursor.map(|c| c.x),
+                (MouseButton::Left, ElementState::Pressed) if self.game.attack_armed => {
+                    if let Some((at, size)) = self.cursor() {
+                        self.game.attack_move_at(at, size);
+                    }
+                }
                 (MouseButton::Left, ElementState::Pressed) => {
                     self.game.drag = r.cursor.map(|c| {
                         let p = Vec2::new(c.x as f32, c.y as f32);
                         (p, p)
                     });
                 }
-                (MouseButton::Right, ElementState::Pressed) => self.order_move(),
+                (MouseButton::Right, ElementState::Pressed) if self.game.attack_armed => self.game.attack_armed = false,
+                (MouseButton::Right, ElementState::Pressed) => {
+                    if let Some((at, size)) = self.cursor() {
+                        self.game.order_at(at, size);
+                    }
+                }
                 _ => {}
             },
             _ => {}
