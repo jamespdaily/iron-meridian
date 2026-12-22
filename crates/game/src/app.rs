@@ -8,7 +8,7 @@ use anyhow::Result;
 use glam::Vec2;
 use im_audio::{Audio, Tone};
 use im_game::debug_ui::HISTORY;
-use im_game::{models, selection};
+use im_game::{horizon, models, selection};
 use im_render::{Renderer, Target, egui};
 use im_ui::Action;
 use std::collections::HashSet;
@@ -88,6 +88,7 @@ impl App {
                 vsync: self.options.vsync,
             },
             &self.game.terrain.mesh(),
+            &horizon::country(&self.game.terrain),
             &models::ground(&data)?,
             &models::all(),
             &models::figures(&data)?,

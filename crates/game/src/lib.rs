@@ -4,6 +4,7 @@ pub mod camera;
 pub mod clock;
 pub mod debug_ui;
 pub mod effects;
+pub mod horizon;
 pub mod hud;
 pub mod minimap;
 pub mod models;

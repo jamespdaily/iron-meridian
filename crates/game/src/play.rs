@@ -8,6 +8,7 @@ use im_game::camera::RtsCamera;
 use im_game::clock::{SimClock, TICK};
 use im_game::debug_ui::{DebugAction, DebugInfo, DebugPanel, HISTORY};
 use im_game::effects::Effects;
+use im_game::horizon;
 use im_game::hud::{self, Choice, Status};
 use im_game::notices::Notices;
 use im_game::overlay::{Overlay, drag_box};
@@ -470,7 +471,7 @@ impl Game {
 
     pub fn view(&mut self, aspect: f32) -> SceneView {
         profiling::scope!("interpolate");
-        self.camera.focus_height = self.terrain.height_at(self.camera.focus);
+        self.camera.stand_on(|p| self.terrain.height_at(p));
         let selection = &self.selection;
         let alpha = self.clock.alpha();
         // Between ticks too, so machinery and clouds move smoothly.
@@ -480,6 +481,7 @@ impl Game {
         let (drawn, centres) = (&mut self.drawn, &mut self.centres);
         draw_units(&self.prev, &self.cur, alpha, &self.poses, &self.terrain, is_selected, drawn, centres);
         draw_structures(&self.cur, &self.terrain, time, is_selected, drawn);
+        horizon::draw_wrecks(&self.terrain, drawn);
         self.effects.draw(&self.terrain, (1.0 - alpha) * TICK.as_secs_f32(), drawn);
         self.site = self.pointer.and_then(|(at, size)| self.site_at(at, size));
         if let Some(site) = &self.site {

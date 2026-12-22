@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use glam::Vec2;
 use im_audio::{Audio, Tape};
 use im_ecs::Entity;
-use im_game::models;
+use im_game::{horizon, models};
 use im_render::{EguiFrame, Renderer, SceneView, Target, UiFrame, egui};
 use im_sim::{BuildingKind, Order, UnitKind};
 use std::io::Write;
@@ -50,7 +50,7 @@ fn frame_by_hand(game: &mut Game, framing: Framing) {
     camera.focus = framing.focus.into();
     camera.distance = framing.distance;
     camera.yaw = framing.yaw.to_radians();
-    camera.focus_height = game.terrain.height_at(camera.focus);
+    camera.stand_on(|p| game.terrain.height_at(p));
 }
 
 /// Frames a second in a film.
@@ -161,7 +161,7 @@ fn base_screenshot(game: &mut Game, ticks: u64) {
     game.camera.yaw = (-toward.x).atan2(-toward.y);
     game.camera.look_at((hq_at + Vec2::new(base[0], base[2])) / 2.0 + toward.normalize_or_zero() * 14.0);
     game.camera.distance = 95.0;
-    game.camera.focus_height = game.terrain.height_at(game.camera.focus);
+    game.camera.stand_on(|p| game.terrain.height_at(p));
 }
 
 fn battle_screenshot(game: &mut Game, ticks: u64) {
@@ -183,12 +183,19 @@ fn battle_screenshot(game: &mut Game, ticks: u64) {
     };
     game.camera.look_at(focus);
     game.camera.distance = (apart * 1.1).clamp(90.0, 330.0);
-    game.camera.focus_height = game.terrain.height_at(game.camera.focus);
+    game.camera.stand_on(|p| game.terrain.height_at(p));
 }
 
 fn renderer(game: &Game, target: Target) -> Result<Renderer> {
     let data = front::data()?;
-    Renderer::new(target, &game.terrain.mesh(), &models::ground(&data)?, &models::all(), &models::figures(&data)?)
+    Renderer::new(
+        target,
+        &game.terrain.mesh(),
+        &horizon::country(&game.terrain),
+        &models::ground(&data)?,
+        &models::all(),
+        &models::figures(&data)?,
+    )
 }
 
 fn render_screenshot(game: &mut Game, options: &Options, path: &Path) -> Result<()> {

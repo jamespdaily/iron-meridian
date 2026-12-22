@@ -76,8 +76,10 @@ fn light_around(world: vec3<f32>) -> vec3<f32> {
     return sum;
 }
 
-fn fresnel(f0: vec3<f32>, cos_theta: f32) -> vec3<f32> {
-    return f0 + (1.0 - f0) * pow(max(1.0 - cos_theta, 0.0), 5.0);
+// Schlick's, but a rough surface shades itself at a glancing angle, or soil
+// would shine like water towards a low sun.
+fn fresnel(f0: vec3<f32>, roughness: f32, cos_theta: f32) -> vec3<f32> {
+    return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(max(1.0 - cos_theta, 0.0), 5.0);
 }
 
 // How much sky light a surface in a corner shows, given what share of the sky
@@ -111,7 +113,7 @@ fn light(s: Surface, world: vec3<f32>, geometric_normal: vec3<f32>, pixel: vec4<
         let distribution = a2 / (PI * d * d);
         let visibility =
             0.5 / (n_l * sqrt(n_v * n_v * (1.0 - a2) + a2) + n_v * sqrt(n_l * n_l * (1.0 - a2) + a2));
-        let f = fresnel(f0, max(dot(v, h), 0.0));
+        let f = fresnel(f0, s.roughness, max(dot(v, h), 0.0));
         let reflected = diffuse / PI * (1.0 - f) + distribution * visibility * f;
         let reaching = sun_visibility(world, geometric_normal) * cloud_light(world);
         color += reflected * SUN_COLOR * (SUN_STRENGTH * n_l * reaching);

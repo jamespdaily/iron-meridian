@@ -92,7 +92,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let facing_x = Spot(along_z + 0.31, dpdx(along_z), dpdy(along_z));
 
     let patches = fbm(p / 3.1 + 9.0, footprint / 3.1) - 0.5;
-    let marks = textureSampleLevel(ground_marks, linear_sampler, p * frame.map.x, 0.0).rg;
+    // Past the edge of the map nothing leaves a mark, and the ground is dimmer, to show where it ends.
+    let past = length(p - clamp(p, vec2<f32>(0.0), vec2<f32>(1.0 / frame.map.x)));
+    let on_map = select(0.0, 1.0, past == 0.0);
+    let marks = textureSampleLevel(ground_marks, linear_sampler, p * frame.map.x, 0.0).rg * on_map;
 
     var ground = lay(turf_color, turf_surface, flat_spot, patches);
     let c = cover(p, n.y, marks.g, footprint);
@@ -112,7 +115,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let rut = vec2<f32>(
         textureSampleLevel(ground_marks, linear_sampler, (p + vec2<f32>(0.14, 0.0)) * frame.map.x, 0.0).g - marks.g,
         textureSampleLevel(ground_marks, linear_sampler, (p + vec2<f32>(0.0, 0.14)) * frame.map.x, 0.0).g - marks.g,
-    ) * 0.55;
+    ) * 0.55 * on_map;
     var lean = vec3<f32>(ground.lean.x + rut.x, 0.0, ground.lean.y + rut.y);
 
     if c.steep > 0.0 {
@@ -131,7 +134,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let burnt = smoothstep(0.08, 0.75, marks.r * (0.55 + 0.9 * ground.color.a));
     // Light that finds its way into cracks and between blades comes out again darker.
     let shade = mix(0.55, 1.0, ground.openness);
-    let albedo = mix(ground.color.rgb * shade, vec3<f32>(0.012, 0.0105, 0.0095), burnt * 0.92);
+    let albedo = mix(ground.color.rgb * shade * mix(1.0, 0.7, smoothstep(0.0, 6.0, past)), vec3<f32>(0.012, 0.0105, 0.0095), burnt * 0.92);
     let surface = Surface(albedo, bumped, max(ground.roughness, burnt * 0.95), 0.0, vec3<f32>(0.0), ground.openness);
     return vec4<f32>(light(surface, in.world, n, in.clip), 1.0);
 }

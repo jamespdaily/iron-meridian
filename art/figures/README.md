@@ -14,6 +14,7 @@ That takes about ten minutes on four cores for the tank and two for a man. The s
   surface over a body's limbs and `cloth(...)` a sheet; both bend with the bones they are given.
 - `foreman.py` is the Diesel Bloc's main tank.
 - `rifleman.py` is its line infantryman.
+- `landship.py` and `airship.py` are the wrecks on the horizon, built about 12 metres long and scaled up by the game.
 
 `card.py foreman tank` and `card.py rifleman rifleman` print the units' cards for the UI. Run it again when a figure changes.
 

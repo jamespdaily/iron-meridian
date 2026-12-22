@@ -235,6 +235,8 @@ Two passes join the list in 4a: ground marks first, only when there are new ones
 - **Blending is by height,** so mud fills the gaps between stones instead of fading across them. Each material is laid two ways in patches, which hides that it repeats. Cliffs take their rock from the side, so its beds stay level.
 - **Standing grass** covers what is near the camera, up to 85 metres off. The CPU only picks which eight-metre patches are in view; the vertex shader makes every blade from its number, so nothing is stored. Blades lie down where tracks have passed and are gone where the ground is burnt. They receive shadows but cast none.
 
+**The horizon.** The last of the zoom tips the camera up until the skyline shows. Past the map's edge the country runs on for 2.6 km (`crates/game/src/horizon.rs`), a little darker than the map so the edge is plain. Wrecks up to 400 metres long lie on it, at least one whichever way you look. They are figures like the units, built about 12 metres long and scaled up, so paint and rust stay fine for the distance. None of it exists in the simulation.
+
 **4d, sound.** Every sound is made in code when the game starts (`crates/audio`), from noise, filters and struck-metal partials, for the same reasons as the models. There are no sound files. `kira` does the playing; the rules for what is heard are ours and are tested without a sound card.
 
 - **The ear** is the spot the camera looks at. Zooming out counts as walking away, and past 150 m a sound goes dull and echoes.

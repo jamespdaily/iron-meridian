@@ -75,7 +75,7 @@ pub fn all() -> Vec<ModelMesh> {
 
 pub use bloc::{HQ_LAMP, PUMP_PIVOT};
 
-/// A textured unit with bones, and the number the renderer knows it by.
+/// A textured unit, or a piece of scenery, with bones, and the number the renderer knows it by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Figure {
@@ -83,6 +83,10 @@ pub enum Figure {
     Foreman,
     /// The Diesel Bloc's Line Shift rifleman.
     Rifleman,
+    /// A dead land battleship, for the horizon.
+    Landship,
+    /// A dead airship, for the horizon.
+    Airship,
 }
 
 macro_rules! skeleton {
@@ -94,13 +98,15 @@ macro_rules! skeleton {
 }
 
 impl Figure {
-    pub const ALL: [Figure; 2] = [Figure::Foreman, Figure::Rifleman];
+    pub const ALL: [Figure; 4] = [Figure::Foreman, Figure::Rifleman, Figure::Landship, Figure::Airship];
 
     /// What its files are called.
     fn name(self) -> &'static str {
         match self {
             Figure::Foreman => "foreman",
             Figure::Rifleman => "rifleman",
+            Figure::Landship => "landship",
+            Figure::Airship => "airship",
         }
     }
 
@@ -108,6 +114,8 @@ impl Figure {
         match self {
             Figure::Foreman => skeleton!("foreman"),
             Figure::Rifleman => skeleton!("rifleman"),
+            Figure::Landship => skeleton!("landship"),
+            Figure::Airship => skeleton!("airship"),
         }
     }
 }
@@ -246,7 +254,9 @@ mod tests {
             let budgets = match kind {
                 Figure::Foreman => [75_000, 30_000, 15_000],
                 Figure::Rifleman => [20_000, 8_000, 3_000],
+                Figure::Landship | Figure::Airship => [80_000, 45_000, 30_000],
             };
+            let owned = matches!(kind, Figure::Foreman | Figure::Rifleman);
             assert_eq!(figure.details.len(), budgets.len());
             for (mesh, budget) in figure.details.iter().zip(budgets) {
                 let triangles = mesh.indices.len() / 3;
@@ -265,7 +275,7 @@ mod tests {
                 assert_eq!(texture.levels.last().unwrap().len(), 4, "halved down to one texel");
             }
             let painted = figure.color.levels[0].as_chunks::<4>().0.iter().filter(|p| p[3] > 128).count();
-            assert!(painted * 5 > figure.color.levels[0].len() / 4, "{kind:?} shows little of its owner");
+            assert!(!owned || painted * 5 > figure.color.levels[0].len() / 4, "{kind:?} shows little of its owner");
         }
     }
 

@@ -235,7 +235,10 @@ def corners(objects, scale, bones):
             which[:, 0], which[:, 4] = bones.index(o["bone"]), 255
         parts = [to_game(world) * scale, to_game(normal), to_game(tangent), sign, uv * [1, -1] + [0, 1], which, to_game(slide) * scale, to_game(slid)]
         rows.append(np.hstack(parts))
-    return np.vstack(rows).astype(np.float32)
+    rows = np.vstack(rows).astype(np.float32)
+    # Thinning leaves slivers that face nowhere. They would draw as black specks.
+    faces = np.linalg.norm(rows[:, 3:6], axis=1).reshape(-1, 3).min(1) > 0.5
+    return rows[np.repeat(faces, 3)]
 
 
 def weights(points, skin, bones):

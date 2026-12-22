@@ -270,10 +270,12 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    /// [`DrawList`]s refer to `models` and `figures` by their places in the slices.
+    /// `terrain` is the map, a square grid from [`crate::mesh::heightfield`], and `beyond` the
+    /// ground round it, where no grass stands. [`DrawList`]s refer to `models` and `figures` by their places in the slices.
     pub fn new(
         target: Target,
         terrain: &MeshData,
+        beyond: &MeshData,
         ground: &Ground,
         models: &[ModelMesh],
         figures: &[Figure],
@@ -358,7 +360,9 @@ impl Renderer {
         let (linear_clamp, shadow_sampler) =
             unsafe { (device.create_sampler(&sampler, None)?, device.create_sampler(&comparison, None)?) };
         let descriptors = descriptor_pool(device)?;
-        let terrain_mesh = upload_mesh(&ctx, allocator_ref, "terrain", terrain)?;
+        let mut land = terrain.clone();
+        land.append(beyond);
+        let terrain_mesh = upload_mesh(&ctx, allocator_ref, "terrain", &land)?;
         let ground = upload_ground(&ctx, allocator_ref, pipelines.ground.set, ground, &heights)?;
         let models = upload_models(&ctx, allocator_ref, models)?;
         let figures = upload_figures(&ctx, allocator_ref, pipelines.figure.set, figures)?;

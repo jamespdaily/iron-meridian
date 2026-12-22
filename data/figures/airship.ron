@@ -1,0 +1,14 @@
+// Written by art/figures/bake.py; edit the figure's script instead.
+(
+    bones: [
+        (name: "root", parent: None, at: (0.0, 0.0, 0.0), roll: None),
+    ],
+    details: [
+        (vertices: 91845, indices: 190413),
+        (vertices: 71645, indices: 120294),
+        (vertices: 59959, indices: 88014),
+    ],
+    points: {
+    },
+    link: None,
+)
