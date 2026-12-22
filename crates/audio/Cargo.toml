@@ -1,0 +1,17 @@
+[package]
+name = "im-audio"
+description = "Sounds made in code, and the mix that decides which of them are heard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+glam.workspace = true
+im-core.workspace = true
+kira.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true

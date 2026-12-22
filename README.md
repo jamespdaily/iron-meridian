@@ -5,11 +5,11 @@ A dieselpunk real-time strategy game on a custom Rust + Vulkan engine. Personal 
 - [Game design](docs/game-design.md): pillars, factions, systems, UI and art direction, phases
 - [Technical architecture](docs/architecture.md): engine, deterministic simulation, renderer, UI, assets, tools
 
-**Status:** Phase 3 (a full match against the computer) done. Phase 4 (the Diesel Bloc at final quality) is under way: the lighting, the Bloc's units and buildings, and battle effects are in; sound and the game UI are next.
+**Status:** Phase 3 (a full match against the computer) done. Phase 4 (the Diesel Bloc at final quality) is under way: the lighting, the Bloc's units and buildings, battle effects and sound are in; the game UI is next.
 
 ## Build and run
 
-Needs stable Rust (installed by `rustup` from `rust-toolchain.toml`) and a GPU driver with Vulkan 1.3.
+Needs stable Rust (installed by `rustup` from `rust-toolchain.toml`) and a GPU driver with Vulkan 1.3. On Linux, building the sound output also needs `libasound2-dev`.
 Shaders compile from WGSL during the build, so no shader SDK is needed. For Vulkan validation
 in debug builds, install the [Vulkan SDK](https://vulkan.lunarg.com/) (it provides the layer).
 
@@ -19,6 +19,8 @@ cargo run --release -- --battle     # the Phase 2 test scene: two armies of 500,
 cargo run --release -- --no-vsync   # uncapped frame rate
 cargo run --release -- --screenshot out.png --ticks 200   # headless render to PNG
 cargo run --release -- --screenshot out.png --ticks 1400 --camera 65,274,12,60   # ... from up close
+cargo run --release -- --film out.mp4 --ticks 5640 --camera 52,240,40,125   # six seconds of video (needs ffmpeg)
+cargo run --release -- --volume 40      # 0 to 100; 0 is silent
 cargo run --release -- --debug-ui   # start with the debug panel open
 cargo run --release -- --no-ai      # the red side does nothing
 cargo run --release --features profile   # stream timings to Tracy

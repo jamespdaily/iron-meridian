@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/ecs", "crates/sim", "crates/render", "crates/game"]
+members = ["crates/core", "crates/ecs", "crates/sim", "crates/render", "crates/audio", "crates/game"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,7 @@ im-core = { path = "crates/core" }
 im-ecs = { path = "crates/ecs" }
 im-sim = { path = "crates/sim" }
 im-render = { path = "crates/render" }
+im-audio = { path = "crates/audio" }
 anyhow = "1"
 ash = "0.38"
 ash-window = "0.13"
@@ -23,6 +24,8 @@ egui-ash-renderer = { version = "0.13", features = ["gpu-allocator"] }
 egui-winit = { version = "0.36", default-features = false, features = ["clipboard", "links", "wayland", "x11"] }
 glam = { version = "0.34", features = ["bytemuck"] }
 gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
+# No file formats: every sound is made in code.
+kira = { version = "0.12", default-features = false, features = ["cpal"] }
 log = "0.4"
 env_logger = "0.11"
 naga = { version = "31", features = ["wgsl-in", "spv-out"] }

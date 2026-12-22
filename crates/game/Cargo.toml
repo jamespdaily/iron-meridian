@@ -19,6 +19,7 @@ anyhow.workspace = true
 egui-winit.workspace = true
 env_logger.workspace = true
 glam.workspace = true
+im-audio.workspace = true
 im-core.workspace = true
 im-ecs.workspace = true
 im-render.workspace = true

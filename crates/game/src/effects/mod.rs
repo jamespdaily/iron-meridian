@@ -1,5 +1,5 @@
-//! What the player sees happen: shots, explosions, wrecks, smoke, and marks
-//! on the ground. All of it is worked out from the simulation's snapshots a
+//! What the player sees and hears happen: shots, explosions, wrecks, smoke, and
+//! marks on the ground. All of it is worked out from the simulation's snapshots a
 //! tick at a time, and none of it feeds back.
 
 mod particles;
@@ -8,6 +8,7 @@ use crate::models::{self, SOLDIER_MUZZLE, TANK_EXHAUSTS, TANK_MUZZLE, TRUCK_EXHA
 use crate::pose::{Pose, Poses};
 use crate::scene::{self, Standing, TerrainView, building_floor};
 use glam::{Affine3A, Quat, Vec2, Vec3};
+use im_audio::{Cue, Hum, Sound, Source};
 use im_ecs::Entity;
 use im_render::{DrawList, Mark, ModelInstance};
 use im_sim::{BuildingKind, BuildingView, Snapshot, UnitKind, UnitView};
@@ -52,6 +53,10 @@ pub struct Effects {
     /// Seconds until each event.
     due: Vec<(f32, Event)>,
     marks: Vec<Mark>,
+    /// What was to be heard, until someone takes it.
+    pub cues: Vec<Cue>,
+    /// What is making a steady noise as of the last tick.
+    pub sources: Vec<Source>,
 }
 
 fn find(units: &[UnitView], e: Entity) -> Option<&UnitView> {
@@ -73,6 +78,7 @@ impl Effects {
     /// Adds what the tick from `prev` to `cur`, `dt` seconds long, gave rise
     /// to. `poses` must already have been moved on to `cur`.
     pub fn advance(&mut self, prev: &Snapshot, cur: &Snapshot, poses: &Poses, terrain: &TerrainView, dt: f32) {
+        self.sources.clear();
         self.shots(cur, poses, terrain);
         self.deaths(prev, cur, poses, terrain);
         self.events(terrain, dt);
@@ -101,9 +107,11 @@ impl Effects {
             let ahead = (hit - muzzle).normalize_or(Vec3::Z);
             let flight = self.air.tracer(muzzle, hit, shell);
             if shell {
+                self.sound(Sound::Cannon, muzzle, 1.0);
                 self.air.cannon_shot(muzzle, ahead, terrain.height_at(Vec2::new(muzzle.x, muzzle.z)));
                 self.due.push((flight, Event::Burst { at: hit, size: 0.75 }));
             } else {
+                self.sound(Sound::Rifle, muzzle, 1.0);
                 self.air.rifle_shot(muzzle, ahead);
                 let hard = near_metal(cur, target);
                 self.due.push((flight, Event::Bullet { at: hit, hard }));
@@ -137,6 +145,7 @@ impl Effects {
                 let size = 1.2 + self.air.roll() * 1.3;
                 self.due.push((when, Event::Burst { at: floor + Vec3::new(x, y, z), size }));
             }
+            self.sound(Sound::Collapse, floor, 1.0);
             self.scorch(flat(b.centre), b.size * 0.95, 1.0);
             self.ruins.push(Ruin { building: b.clone(), age: 0.0 });
         }
@@ -153,8 +162,12 @@ impl Effects {
         });
         for event in now {
             match event {
-                Event::Bullet { at, hard } => self.air.bullet_strike(at, hard),
+                Event::Bullet { at, hard } => {
+                    self.sound(if hard { Sound::Metal } else { Sound::Dirt }, at, 1.0);
+                    self.air.bullet_strike(at, hard);
+                }
                 Event::Burst { at, size } => {
+                    self.sound(Sound::Explosion, at, size / 1.5);
                     self.air.explosion(at, size);
                     let ground = Vec2::new(at.x, at.z);
                     if at.y - terrain.height_at(ground) < 2.0 * size {
@@ -163,6 +176,14 @@ impl Effects {
                 }
             }
         }
+    }
+
+    fn sound(&mut self, sound: Sound, at: Vec3, level: f32) {
+        self.cues.push(Cue { sound, at, level });
+    }
+
+    fn hum(&mut self, hum: Hum, at: Vec3, level: f32) {
+        self.sources.push(Source { hum, at, level });
     }
 
     fn scorch(&mut self, at: Vec2, radius: f32, strength: f32) {
@@ -180,6 +201,11 @@ impl Effects {
         let place = footing(terrain, unit, now.heading);
         let gone = now.travel - before.travel;
         let working = gone > 0.0;
+        let engine = if unit.kind == UnitKind::Tank { Hum::Tank } else { Hum::Truck };
+        self.hum(engine, place.translation.into(), if working { 1.0 } else { 0.4 });
+        if working && unit.kind == UnitKind::Tank {
+            self.hum(Hum::Tracks, place.translation.into(), 1.0);
+        }
         for &pipe in exhausts {
             if self.air.roll() < if working { 0.4 } else { 0.07 } {
                 self.air.exhaust(place.transform_point3(pipe), working);
@@ -220,11 +246,15 @@ impl Effects {
                 self.air.chimney(place.transform_point3(mouth));
             }
         }
+        if b.kind != BuildingKind::Hq {
+            self.hum(Hum::Works, place.translation.into(), 1.0);
+        }
         if b.kind == BuildingKind::Refinery {
             let flare = place.transform_point3(models::FLARE);
             self.air.fire(flare, 0.5, 0.55);
         }
         if b.health < 0.6 {
+            self.hum(Hum::Fire, place.translation.into(), 1.0);
             let roof = Vec3::new(1.4, models::building_height(b.kind) * 0.85, 0.8);
             self.air.fire(place.transform_point3(roof), 1.3, 1.0);
         }
@@ -239,7 +269,9 @@ impl Effects {
             w.age += dt;
             if w.unit.kind != UnitKind::Rifleman && w.age < WRECK_LIFE * 0.6 {
                 let at = footing(terrain, &w.unit, w.pose.heading).transform_point3(Vec3::new(0.1, 1.1, -0.5));
-                self.air.fire(at, 1.0, 1.0 - w.age / WRECK_LIFE);
+                let left = 1.0 - w.age / WRECK_LIFE;
+                self.air.fire(at, 1.0, left);
+                self.sources.push(Source { hum: Hum::Fire, at, level: 0.6 * left });
             }
         }
         self.wrecks.retain(|w| w.age < wreck_life(w.unit.kind));
@@ -251,9 +283,13 @@ impl Effects {
                     self.air.settling(floor, r.building.size);
                 }
             }
+            let left = 1.0 - 1.6 * r.age / RUIN_LIFE;
+            if left > 0.0 {
+                self.sources.push(Source { hum: Hum::Fire, at: floor, level: 1.4 * left });
+            }
             for (x, z) in [(-1.8, 1.0), (1.2, -1.6), (1.9, 2.0)] {
                 let at = Vec3::new(floor.x + x, floor.y + 0.4, floor.z + z);
-                self.air.fire(at, 1.4, 1.0 - 1.6 * r.age / RUIN_LIFE);
+                self.air.fire(at, 1.4, left);
             }
         }
         // Building over a ruin clears it.
@@ -428,6 +464,8 @@ mod tests {
             s.step(snapshot(tick, &units));
         }
         assert!(s.draw().marks.iter().any(|m| (m.centre[0] - 30.0).abs() < 1.0), "it burst at the target");
+        let heard: Vec<_> = s.effects.cues.iter().map(|c| (c.sound, c.at.x > 20.0)).collect();
+        assert_eq!(heard, [(Sound::Cannon, false), (Sound::Explosion, true)]);
     }
 
     #[test]
