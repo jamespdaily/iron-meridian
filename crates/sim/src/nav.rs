@@ -187,6 +187,11 @@ pub struct FlowField {
 }
 
 impl FlowField {
+    /// A field to `goal` that leads nowhere until it is built.
+    pub fn unbuilt(grid: &NavGrid, goal: u32) -> FlowField {
+        FlowField { goal, cost: vec![UNREACHABLE; grid.len()] }
+    }
+
     /// Dijkstra outward from `goal`. Ties pop in cell order, so the result
     /// depends only on the grid and the goal.
     pub fn build(grid: &NavGrid, goal: u32) -> FlowField {

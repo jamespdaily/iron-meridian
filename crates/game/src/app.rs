@@ -7,13 +7,13 @@ use im_ecs::Entity;
 use im_game::camera::RtsCamera;
 use im_game::clock::SimClock;
 use im_game::debug_ui::{DebugAction, DebugInfo, DebugPanel, HISTORY};
-use im_game::scene::{TerrainView, building_at, interpolate, push_structures};
+use im_game::scene::{TerrainView, building_at, ghost, interpolate, push_structures};
 use im_game::selection::{self, Selection};
 use im_render::{Renderer, SceneView, Target, UiFrame, UnitInstance, egui};
 use im_sim::ai::PushAi;
 use im_sim::{
-    BuildingView, Command, CommandSchedule, INPUT_DELAY_TICKS, Order, PlayerId, QUEUE_LIMIT, SUPPLY_CAP, Snapshot,
-    UnitKind, World,
+    BuildingKind, BuildingView, Command, CommandSchedule, INPUT_DELAY_TICKS, Order, PlayerId, QUEUE_LIMIT, Refusal,
+    SUPPLY_CAP, Snapshot, UnitKind, World,
 };
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -55,10 +55,16 @@ fn production_key(kind: UnitKind) -> KeyCode {
     }
 }
 
+/// What the HQ can put up, and the key for each.
+const BUILD_MENU: [(BuildingKind, KeyCode); 2] =
+    [(BuildingKind::Refinery, KeyCode::KeyB), (BuildingKind::Factory, KeyCode::KeyV)];
+
 fn key_label(code: KeyCode) -> &'static str {
     match code {
         KeyCode::KeyR => "R",
         KeyCode::KeyT => "T",
+        KeyCode::KeyB => "B",
+        KeyCode::KeyV => "V",
         _ => "?",
     }
 }
@@ -67,6 +73,14 @@ fn key_label(code: KeyCode) -> &'static str {
 enum HudAction {
     Produce(Entity, UnitKind),
     Cancel(Entity),
+    Place(BuildingKind),
+}
+
+/// Where the building being placed would stand, and whether it may.
+struct Site {
+    kind: BuildingKind,
+    centre: im_core::FVec2,
+    verdict: Result<(), Refusal>,
 }
 
 /// Everything about the running game that does not depend on the window.
@@ -83,6 +97,12 @@ struct Game {
     ai: Option<PushAi>,
     /// The next left click sets an attack-move destination.
     attack_armed: bool,
+    /// The building the next left click puts down.
+    placing: Option<BuildingKind>,
+    /// The cursor and window size in pixels, while the cursor is over the map.
+    pointer: Option<(Vec2, Vec2)>,
+    /// Where `placing` would go this frame, if the cursor is over ground.
+    site: Option<Site>,
     /// Where a left-button drag started and where the cursor is now, in pixels.
     drag: Option<(Vec2, Vec2)>,
     /// The last control group recalled and when, to spot a double tap.
@@ -113,6 +133,9 @@ impl Game {
             selection: Selection::default(),
             ai: options.ai.then(|| PushAi::new(AI_PLAYER)),
             attack_armed: false,
+            placing: None,
+            pointer: None,
+            site: None,
             drag: None,
             last_recall: None,
             panel: DebugPanel::new(options.debug_ui),
@@ -129,7 +152,7 @@ impl Game {
     fn reset_camera(&mut self) {
         let size = self.terrain.size();
         self.camera = RtsCamera::new((Vec2::ZERO, Vec2::splat(size)));
-        let hq = self.cur.buildings.iter().find(|b| b.owner == LOCAL_PLAYER && b.kind == im_sim::BuildingKind::Hq);
+        let hq = self.cur.buildings.iter().find(|b| b.owner == LOCAL_PLAYER && b.kind == BuildingKind::Hq);
         let (home, ahead) = match hq {
             Some(hq) => (Some(Vec2::new(hq.centre[0], hq.centre[2])), 15.0),
             None => (army_centre(&self.cur, |owner| owner == LOCAL_PLAYER), 40.0),
@@ -198,6 +221,38 @@ impl Game {
         if b.kind.produces().contains(&kind) {
             let building = b.entity;
             self.issue(Order::Produce { building, kind });
+        }
+    }
+
+    fn hq_selected(&self) -> bool {
+        self.selected_building().is_some_and(|b| b.kind == BuildingKind::Hq)
+    }
+
+    /// Starts choosing where `kind` goes.
+    fn start_placing(&mut self, kind: BuildingKind) {
+        self.attack_armed = false;
+        self.placing = Some(kind);
+    }
+
+    /// Where the building being placed would go for a cursor at `at`.
+    fn site_at(&self, at: Vec2, size: Vec2) -> Option<Site> {
+        let kind = self.placing?;
+        let ground = self.ground_at(at, size)?;
+        let (_, centre) = self.world.footprint_at(kind, ground);
+        let verdict = self.world.can_place(LOCAL_PLAYER, kind, ground).map(|_| ());
+        Some(Site { kind, centre, verdict })
+    }
+
+    /// Left click while placing. A spot that is refused leaves the ghost up,
+    /// with its reason, to try again; `keep` goes on to place another.
+    fn place_at(&mut self, at: Vec2, size: Vec2, keep: bool) {
+        let Some(site) = self.site_at(at, size) else { return };
+        if site.verdict.is_err() {
+            return;
+        }
+        self.issue(Order::Build { kind: site.kind, at: site.centre });
+        if !keep {
+            self.placing = None;
         }
     }
 
@@ -298,12 +353,32 @@ impl Game {
                 });
             },
         );
+        if let Some(kind) = self.placing {
+            let refusal = self.site.as_ref().and_then(|s| s.verdict.err());
+            let (line, colour) = match refusal {
+                Some(r) => (r.reason().to_string(), egui::Color32::from_rgb(230, 100, 80)),
+                None => (format!("Left-click to build a {}", kind.name()), HUD_TEXT),
+            };
+            egui::Area::new(egui::Id::new("placing"))
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.label(egui::RichText::new(line).size(18.0).color(colour));
+                            ui.label("Shift keeps placing, right-click or Esc cancels");
+                        });
+                    });
+                });
+        }
         let Some(b) = self.selected_building() else { return actions };
         let ppp = ctx.pixels_per_point();
-        if let (Some(from), Some(to)) = (
-            self.camera.project(Vec3::from(b.centre), size),
-            self.camera.project(Vec3::from(b.rally) + Vec3::Y * 0.3, size),
-        ) {
+        if !b.kind.produces().is_empty()
+            && let (Some(from), Some(to)) = (
+                self.camera.project(Vec3::from(b.centre), size),
+                self.camera.project(Vec3::from(b.rally) + Vec3::Y * 0.3, size),
+            )
+        {
             let painter = ctx.layer_painter(egui::LayerId::background());
             let (from, to) = (egui::pos2(from.x / ppp, from.y / ppp), egui::pos2(to.x / ppp, to.y / ppp));
             painter.line_segment([from, to], egui::Stroke::new(1.5, HUD_TEXT.gamma_multiply(0.6)));
@@ -315,6 +390,10 @@ impl Game {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_min_width(320.0);
                     ui.label(text(b.kind.name().to_string()));
+                    if b.built < 1.0 {
+                        ui.add(egui::ProgressBar::new(b.built).text("Under construction"));
+                        return;
+                    }
                     if b.kind.refine_ticks().is_some() {
                         ui.label(format!("Crude waiting to refine: {}", b.crude));
                     }
@@ -327,6 +406,18 @@ impl Game {
                             let button = ui.add_enabled(can, egui::Button::new(label).min_size(egui::vec2(96.0, 40.0)));
                             if button.clicked() {
                                 actions.push(HudAction::Produce(b.entity, kind));
+                            }
+                        }
+                        if b.kind == BuildingKind::Hq {
+                            ui.separator();
+                            for (kind, key) in BUILD_MENU {
+                                let Some(cost) = kind.cost() else { continue };
+                                let label = format!("{} [{}]\n{cost} fuel", kind.name(), key_label(key));
+                                let can = self.cur.fuel[player] >= cost;
+                                let button = egui::Button::new(label).min_size(egui::vec2(96.0, 40.0));
+                                if ui.add_enabled(can, button).clicked() {
+                                    actions.push(HudAction::Place(kind));
+                                }
                             }
                         }
                     });
@@ -407,6 +498,17 @@ impl Game {
         let selection = &self.selection;
         interpolate(&self.prev, &self.cur, self.clock.alpha(), |e| selection.contains(e), &mut self.instances);
         push_structures(&self.cur, |e| selection.contains(e), &mut self.instances);
+        self.site = self.pointer.and_then(|(at, size)| self.site_at(at, size));
+        if let Some(site) = &self.site {
+            let (x, z) = (site.centre.x.to_f32(), site.centre.y.to_f32());
+            let y = self.terrain.height_at(Vec2::new(x, z));
+            self.instances.push(ghost(
+                site.kind,
+                self.world.terrain().cell_size().to_f32(),
+                [x, y, z],
+                site.verdict.is_ok(),
+            ));
+        }
         SceneView {
             view_proj: self.camera.view_proj(aspect),
             camera_position: self.camera.eye(),
@@ -457,6 +559,7 @@ impl Game {
             match action {
                 HudAction::Produce(building, kind) => self.issue(Order::Produce { building, kind }),
                 HudAction::Cancel(building) => self.issue(Order::CancelProduction { building }),
+                HudAction::Place(kind) => self.start_placing(kind),
             }
         }
         for action in actions {
@@ -524,9 +627,7 @@ fn base_screenshot(game: &mut Game, ticks: u64) {
     let own = |kind| {
         game.cur.buildings.iter().find(|b| b.owner == LOCAL_PLAYER && b.kind == kind).map(|b| (b.entity, b.centre))
     };
-    let (Some((factory, base)), Some((hq, hq_at))) =
-        (own(im_sim::BuildingKind::Factory), own(im_sim::BuildingKind::Hq))
-    else {
+    let (Some((factory, base)), Some((hq, hq_at))) = (own(BuildingKind::Factory), own(BuildingKind::Hq)) else {
         return;
     };
     game.issue(Order::Produce { building: hq, kind: UnitKind::Truck });
@@ -535,6 +636,12 @@ fn base_screenshot(game: &mut Game, ticks: u64) {
     }
     game.selection.select([factory], false);
     for tick in 0..ticks {
+        // A second refinery, caught half-built.
+        if tick + 210 == ticks
+            && let Some(at) = game.world.find_site(LOCAL_PLAYER, BuildingKind::Refinery)
+        {
+            game.issue(Order::Build { kind: BuildingKind::Refinery, at });
+        }
         // A late order, so the shot catches a unit part-built.
         if tick + 100 == ticks {
             game.issue(Order::Produce { building: factory, kind: UnitKind::Tank });
@@ -724,6 +831,11 @@ impl App {
             return Ok(());
         }
         let input = r.egui_state.take_egui_input(&r.window);
+        let over_map = !over_ui(&ctx, r.cursor);
+        game.pointer = r
+            .cursor
+            .filter(|_| over_map)
+            .map(|c| (Vec2::new(c.x as f32, c.y as f32), Vec2::new(size.width as f32, size.height as f32)));
         // Interpolate first, so overlays line up with what is drawn.
         let view = game.view(size.width as f32 / size.height as f32);
         let mut output = game.ui(&ctx, input, &r.renderer);
@@ -879,8 +991,17 @@ impl ApplicationHandler for App {
                 r.keys.insert(code);
                 match code {
                     KeyCode::Escape if self.game.attack_armed => self.game.attack_armed = false,
+                    KeyCode::Escape if self.game.placing.is_some() => self.game.placing = None,
                     KeyCode::Escape => event_loop.exit(),
-                    KeyCode::KeyF if !event.repeat && !self.game.selection.is_empty() => self.game.attack_armed = true,
+                    KeyCode::KeyF if !event.repeat && !self.game.selection.is_empty() => {
+                        self.game.placing = None;
+                        self.game.attack_armed = true;
+                    }
+                    KeyCode::KeyB | KeyCode::KeyV if !event.repeat && self.game.hq_selected() => {
+                        if let Some((kind, _)) = BUILD_MENU.into_iter().find(|(_, key)| *key == code) {
+                            self.game.start_placing(kind);
+                        }
+                    }
                     KeyCode::F1 if !event.repeat => self.game.panel.open = !self.game.panel.open,
                     KeyCode::KeyR | KeyCode::KeyT if !event.repeat => {
                         let kinds = self.game.selected_building().map(|b| b.kind.produces()).unwrap_or_default();
@@ -942,6 +1063,12 @@ impl ApplicationHandler for App {
                         self.game.attack_move_at(at, size);
                     }
                 }
+                (MouseButton::Left, ElementState::Pressed) if self.game.placing.is_some() => {
+                    let keep = r.modifiers.shift_key();
+                    if let Some((at, size)) = self.cursor() {
+                        self.game.place_at(at, size, keep);
+                    }
+                }
                 (MouseButton::Left, ElementState::Pressed) => {
                     self.game.drag = r.cursor.map(|c| {
                         let p = Vec2::new(c.x as f32, c.y as f32);
@@ -949,6 +1076,7 @@ impl ApplicationHandler for App {
                     });
                 }
                 (MouseButton::Right, ElementState::Pressed) if self.game.attack_armed => self.game.attack_armed = false,
+                (MouseButton::Right, ElementState::Pressed) if self.game.placing.is_some() => self.game.placing = None,
                 (MouseButton::Right, ElementState::Pressed) => {
                     if let Some((at, size)) = self.cursor() {
                         self.game.order_at(at, size);

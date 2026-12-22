@@ -3,7 +3,7 @@
 use glam::{Vec2, Vec3};
 use im_ecs::Entity;
 use im_render::{MeshData, UnitInstance, mesh};
-use im_sim::{BuildingView, Snapshot, Terrain};
+use im_sim::{BuildingKind, BuildingView, Snapshot, Terrain};
 
 /// Placeholder army colours by owner (linear RGB): olive drab, oxide red.
 const OWNER_COLORS: [[f32; 3]; 2] = [[0.09, 0.11, 0.04], [0.3, 0.035, 0.02]];
@@ -13,6 +13,10 @@ const SELECTED_COLOR: [f32; 3] = [0.75, 0.6, 0.25];
 const BUILDING_TINT: f32 = 2.2;
 /// How much of a building's cube sits below the ground, so it reads as low and wide.
 const BUILDING_SINK: f32 = 0.35;
+/// How far along a site looks when work has just begun, so it shows at once.
+const SITE_START: f32 = 0.12;
+/// The building being placed: where it may go, and where it may not.
+const GHOST_COLORS: [[f32; 3]; 2] = [[0.08, 0.5, 0.12], [0.6, 0.05, 0.03]];
 /// Crude deposits: a dark slick of oil.
 const DEPOSIT_COLOR: [f32; 3] = [0.012, 0.01, 0.008];
 const DEPOSIT_SIZE: f32 = 3.0;
@@ -106,6 +110,19 @@ pub fn interpolate(
     }
 }
 
+/// A building's cube, standing `built` (0..=1) of its full height out of the ground.
+fn building_cube([x, y, z]: [f32; 3], size: f32, built: f32, c: [f32; 3]) -> UnitInstance {
+    let shown = SITE_START + (1.0 - SITE_START) * built;
+    let top = size * (1.0 - BUILDING_SINK) * shown;
+    UnitInstance { centre: [x, y + top - size / 2.0, z], size, color: [c[0], c[1], c[2], 1.0] }
+}
+
+/// The building the player is about to place, on ground point `at`.
+pub fn ghost(kind: BuildingKind, cell_size: f32, at: [f32; 3], allowed: bool) -> UnitInstance {
+    let color = GHOST_COLORS[if allowed { 0 } else { 1 }];
+    building_cube(at, kind.footprint() as f32 * cell_size, 1.0, color)
+}
+
 /// Appends buildings and crude deposits, which never move, after the units.
 pub fn push_structures(cur: &Snapshot, selected: impl Fn(Entity) -> bool, out: &mut Vec<UnitInstance>) {
     for b in &cur.buildings {
@@ -114,9 +131,7 @@ pub fn push_structures(cur: &Snapshot, selected: impl Fn(Entity) -> bool, out: &
         } else {
             OWNER_COLORS[b.owner as usize % OWNER_COLORS.len()].map(|v| v * BUILDING_TINT)
         };
-        let [x, y, z] = b.centre;
-        let centre = [x, y + b.size * (0.5 - BUILDING_SINK), z];
-        out.push(UnitInstance { centre, size: b.size, color: [c[0], c[1], c[2], 1.0] });
+        out.push(building_cube(b.centre, b.size, b.built, c));
     }
     for d in &cur.deposits {
         let [x, y, z] = d.position;
@@ -222,6 +237,7 @@ mod tests {
             size: 8.0,
             queue: Vec::new(),
             progress: 0.0,
+            built: 1.0,
             rally: [x, 2.0, 20.0],
             crude: 0,
         };
@@ -245,6 +261,20 @@ mod tests {
         assert!(out[0].centre[1] < 2.0 + 8.0 / 2.0, "sunk into the ground");
         assert_eq!(out[0].color[..3], OWNER_COLORS[0].map(|v| v * BUILDING_TINT));
         assert_eq!(out[1].color[..3], SELECTED_COLOR);
+    }
+
+    #[test]
+    fn a_site_rises_as_it_is_built() {
+        let mut s = base();
+        let mut top = |built: f32| {
+            s.buildings[0].built = built;
+            let mut out = Vec::new();
+            push_structures(&s, |_| false, &mut out);
+            out[0].centre[1] + out[0].size / 2.0
+        };
+        let (start, half, done) = (top(0.0), top(0.5), top(1.0));
+        assert!(2.0 < start && start < half && half < done, "{start} {half} {done}");
+        assert!((done - (2.0 + 8.0 * (1.0 - BUILDING_SINK))).abs() < 1e-4);
     }
 
     #[test]

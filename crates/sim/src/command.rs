@@ -1,6 +1,6 @@
 //! Orders. Player input, AI and the network all produce the same commands.
 
-use crate::UnitKind;
+use crate::{BuildingKind, UnitKind};
 use im_core::FVec2;
 use im_ecs::Entity;
 use std::collections::BTreeMap;
@@ -30,6 +30,9 @@ pub enum Order {
     Produce { building: Entity, kind: UnitKind },
     /// Take the last unit off a building's queue, refunding it.
     CancelProduction { building: Entity },
+    /// Pay for a building and start it at `at`. Construction needs no
+    /// worker: the site finishes by itself after the building's build time.
+    Build { kind: BuildingKind, at: FVec2 },
     /// Send a building's new units to `target`.
     SetRally { building: Entity, target: FVec2 },
 }
