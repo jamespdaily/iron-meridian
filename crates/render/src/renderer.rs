@@ -1,9 +1,10 @@
 use crate::context::Context;
 use crate::effects::{self, Light, MAX_LIGHTS, Mark, Particle};
+use crate::figure::{self, Bone, Figure, FigureBatch, FigureInstance, FigureMesh};
 use crate::graph::{FrameGraph, ImageId, Plan, Start, Usage};
 use crate::mesh::{DrawList, MeshData, ModelInstance, ModelMesh};
 use crate::pipeline::{PUSH_STAGES, Pipelines, Solid};
-use crate::resources::{Buffer, Image, ImageInfo, one_time_submit};
+use crate::resources::{Buffer, Image, ImageInfo, one_time_submit, upload_texture};
 use crate::shadow::{self, ATLAS_SIZE, CASCADE_SIZE, CASCADES};
 use crate::swapchain::Swapchain;
 use crate::targets::{DEPTH_FORMAT, MARKS_FORMAT, Targets};
@@ -21,6 +22,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 const FRAMES_IN_FLIGHT: usize = 2;
 /// Texels along each side of the map of marks: an eighth of a metre on a 512 m map.
 const MARKS_SIZE: u32 = 4096;
+/// Where the scene's shaders find figures' bones.
+const BONES: u32 = 7;
 const OFFSCREEN_FORMAT: vk::Format = vk::Format::R8G8B8A8_SRGB;
 
 /// Where frames go.
@@ -129,6 +132,22 @@ struct ModelRange {
     first_vertex: i32,
 }
 
+/// A figure's textures, and where each of its versions is in the shared buffers.
+struct GpuFigure {
+    details: Vec<ModelRange>,
+    textures: [Image; 3],
+    set: vk::DescriptorSet,
+}
+
+/// Every figure, with one pair of buffers between them.
+struct GpuFigures {
+    vertices: Buffer,
+    indices: Buffer,
+    all: Vec<GpuFigure>,
+    sampler: vk::Sampler,
+    pool: vk::DescriptorPool,
+}
+
 /// One draw: `count` copies of a model, starting at `first` in the instance buffer.
 #[derive(Clone, Copy)]
 struct Batch {
@@ -143,6 +162,8 @@ struct Frame {
     in_flight: vk::Fence,
     image_available: vk::Semaphore,
     instances: Buffer,
+    figures: Buffer,
+    bones: Buffer,
     particles: Buffer,
     marks: Buffer,
     ui_vertices: Buffer,
@@ -225,8 +246,10 @@ pub struct Renderer {
     gpu_times: Vec<PassTime>,
     terrain: Option<GpuMesh>,
     models: Option<GpuModels>,
+    figures: Option<GpuFigures>,
     /// This frame's draws; empty models are left out.
     batches: Vec<Batch>,
+    figure_batches: Vec<FigureBatch>,
     counts: Counts,
     frames: Vec<Frame>,
     frame_index: usize,
@@ -234,8 +257,8 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    /// [`DrawList`]s refer to `models` by their place in the slice.
-    pub fn new(target: Target, terrain: &MeshData, models: &[ModelMesh]) -> Result<Renderer> {
+    /// [`DrawList`]s refer to `models` and `figures` by their places in the slices.
+    pub fn new(target: Target, terrain: &MeshData, models: &[ModelMesh], figures: &[Figure]) -> Result<Renderer> {
         let window = match &target {
             Target::Window { display, window, .. } => Some((*display, *window)),
             Target::Offscreen { .. } => None,
@@ -318,6 +341,7 @@ impl Renderer {
         let descriptors = descriptor_pool(device)?;
         let terrain_mesh = upload_mesh(&ctx, allocator_ref, "terrain", terrain)?;
         let models = upload_models(&ctx, allocator_ref, models)?;
+        let figures = upload_figures(&ctx, allocator_ref, pipelines.figure.set, figures)?;
 
         let mut frames = Vec::with_capacity(FRAMES_IN_FLIGHT);
         for i in 0..FRAMES_IN_FLIGHT {
@@ -336,6 +360,8 @@ impl Renderer {
                 (pool, cmd, fence, sem)
             };
             let instances = instance_buffer::<ModelInstance>(device, allocator_ref, "models", 1024)?;
+            let figures = instance_buffer::<FigureInstance>(device, allocator_ref, "figures", 256)?;
+            let bones = instance_buffer::<Bone>(device, allocator_ref, "bones", 1 << 13)?;
             let particles = instance_buffer::<Particle>(device, allocator_ref, "particles", 1024)?;
             let marks = instance_buffer::<Mark>(device, allocator_ref, "marks", 64)?;
             let ui_vertices = instance_buffer::<im_ui::Vertex>(device, allocator_ref, "ui vertices", 1 << 14)?;
@@ -354,6 +380,8 @@ impl Renderer {
                 in_flight,
                 image_available,
                 instances,
+                figures,
+                bones,
                 particles,
                 marks,
                 ui_vertices,
@@ -409,7 +437,9 @@ impl Renderer {
             gpu_times: Vec::new(),
             terrain: Some(terrain_mesh),
             models: Some(models),
+            figures: Some(figures),
             batches: Vec::new(),
+            figure_batches: Vec::new(),
             counts: Counts::default(),
             frames,
             frame_index: 0,
@@ -430,7 +460,8 @@ impl Renderer {
         unsafe { device.reset_descriptor_pool(self.descriptors, vk::DescriptorPoolResetFlags::empty())? };
         for frame in &mut self.frames {
             let set = |layout, bindings: &[Binding]| {
-                write_set(device, self.descriptors, layout, frame.uniforms.handle, bindings)
+                let all = [&[Binding::Uniforms(frame.uniforms.handle)], bindings].concat();
+                write_set(device, self.descriptors, layout, &all)
             };
             // Passes that read one image have it in both slots.
             let screen_set = |a: vk::ImageView, b: vk::ImageView| {
@@ -448,6 +479,7 @@ impl Renderer {
                         Binding::Image(marks),
                         Binding::Sampler(self.linear_clamp),
                         Binding::Image(depth),
+                        Binding::Storage(frame.bones.handle),
                     ],
                 )?,
                 ao: screen_set(depth, depth)?,
@@ -599,6 +631,8 @@ impl Renderer {
             first += copies.len();
         }
 
+        self.write_figures(frame_index, scene, view, extent);
+
         self.frames[frame_index].uniforms.write(&[FrameUniforms::new(view, extent, self.map_size, &scene.lights)]);
         let output = OutputImage { image, view: view_handle, extent, present: image_index.is_some() };
         self.record(frame_index, &output, ui.as_ref())?;
@@ -648,6 +682,18 @@ impl Renderer {
         }
         self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
         Ok(())
+    }
+
+    /// Fills in this frame's figures and their bones.
+    fn write_figures(&mut self, frame_index: usize, scene: &DrawList, view: &SceneView, extent: vk::Extent2D) {
+        let figures = self.figures.as_ref().expect("figures exist");
+        let details: Vec<usize> = figures.all.iter().map(|f| f.details.len()).collect();
+        let focal = view.view_proj.row(1).truncate().length() * extent.height as f32 / 2.0;
+        let pixels = |p: Vec3| focal / p.distance(view.camera_position).max(0.01);
+        let (instances, batches) = figure::batches(&scene.figures, &details, pixels);
+        self.frames[frame_index].figures.write(&instances);
+        self.frames[frame_index].bones.write(&scene.figures.bones);
+        self.figure_batches = batches;
     }
 
     /// Declares the frame's passes to a graph, in order.
@@ -882,6 +928,16 @@ impl Renderer {
                 let r = models.ranges[b.model];
                 device.cmd_draw_indexed(cmd, r.index_count, b.count, r.first_index, r.first_vertex, b.first);
             }
+            let figures = self.figures.as_ref().expect("figures exist");
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, which(&self.pipelines.figures));
+            device.cmd_bind_vertex_buffers(cmd, 0, &[figures.vertices.handle, frame.figures.handle], &[0, 0]);
+            device.cmd_bind_index_buffer(cmd, figures.indices.handle, 0, vk::IndexType::UINT32);
+            for b in &self.figure_batches {
+                let f = &figures.all[b.figure];
+                let (r, layout) = (f.details[b.detail], self.pipelines.figure.layout);
+                device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 1, &[f.set], &[]);
+                device.cmd_draw_indexed(cmd, r.index_count, b.count, r.first_index, r.first_vertex, b.first);
+            }
         }
     }
 
@@ -1034,12 +1090,26 @@ impl Renderer {
         let shared = self.allocator.clone().expect("allocator exists until drop");
         let mut allocator = shared.lock().expect("allocator lock");
         let frame = &mut self.frames[frame_index];
-        grow::<ModelInstance>(&device, &mut allocator, &mut frame.instances, "models", scene.len())?;
+        let models = scene.by_model().iter().map(Vec::len).sum();
+        grow::<ModelInstance>(&device, &mut allocator, &mut frame.instances, "models", models)?;
+        let figures = &scene.figures;
+        grow::<FigureInstance>(&device, &mut allocator, &mut frame.figures, "figures", figures.len())?;
+        if grow::<Bone>(&device, &mut allocator, &mut frame.bones, "bones", figures.bones.len())? {
+            let buffer = [vk::DescriptorBufferInfo { buffer: frame.bones.handle, offset: 0, range: vk::WHOLE_SIZE }];
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(frame.sets.scene)
+                .dst_binding(BONES)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&buffer);
+            // SAFETY: the frame's last submission has finished, so nothing uses its set.
+            unsafe { device.update_descriptor_sets(&[write], &[]) };
+        }
         grow::<Particle>(&device, &mut allocator, &mut frame.particles, "particles", scene.particles.len())?;
         grow::<Mark>(&device, &mut allocator, &mut frame.marks, "marks", scene.marks.len())?;
         let (vertices, indices) = ui.map_or((0, 0), |c| (c.vertices.len(), c.indices.len()));
         grow::<im_ui::Vertex>(&device, &mut allocator, &mut frame.ui_vertices, "ui vertices", vertices)?;
-        grow::<u32>(&device, &mut allocator, &mut frame.ui_indices, "ui indices", indices)
+        grow::<u32>(&device, &mut allocator, &mut frame.ui_indices, "ui indices", indices)?;
+        Ok(())
     }
 }
 
@@ -1068,6 +1138,8 @@ impl Drop for Renderer {
                 device.destroy_command_pool(frame.pool, None);
                 frame.timer.destroy(device);
                 frame.instances.destroy(device, allocator);
+                frame.figures.destroy(device, allocator);
+                frame.bones.destroy(device, allocator);
                 frame.particles.destroy(device, allocator);
                 frame.marks.destroy(device, allocator);
                 frame.ui_vertices.destroy(device, allocator);
@@ -1081,6 +1153,15 @@ impl Drop for Renderer {
             if let Some(models) = self.models.take() {
                 models.vertices.destroy(device, allocator);
                 models.indices.destroy(device, allocator);
+            }
+            if let Some(figures) = self.figures.take() {
+                figures.vertices.destroy(device, allocator);
+                figures.indices.destroy(device, allocator);
+                for image in figures.all.into_iter().flat_map(|f| f.textures) {
+                    image.destroy(device, allocator);
+                }
+                device.destroy_sampler(figures.sampler, None);
+                device.destroy_descriptor_pool(figures.pool, None);
             }
             if let Some(sheets) = self.ui_sheets.take() {
                 sheets.destroy(device, allocator);
@@ -1119,9 +1200,11 @@ struct OutputImage {
     present: bool,
 }
 
-/// What a descriptor slot after the uniforms holds.
+/// What a descriptor slot holds.
 #[derive(Clone, Copy)]
 pub enum Binding {
+    Uniforms(vk::Buffer),
+    Storage(vk::Buffer),
     Image(vk::ImageView),
     Sampler(vk::Sampler),
 }
@@ -1133,6 +1216,7 @@ fn descriptor_pool(device: &ash::Device) -> Result<vk::DescriptorPool> {
         vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: SETS },
         vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: SETS * 4 },
         vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: SETS * 2 },
+        vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: FRAMES_IN_FLIGHT as u32 },
     ];
     let info = vk::DescriptorPoolCreateInfo::default().max_sets(SETS).pool_sizes(&sizes);
     // SAFETY: valid create info on a live device.
@@ -1143,37 +1227,42 @@ fn write_set(
     device: &ash::Device,
     pool: vk::DescriptorPool,
     layout: vk::DescriptorSetLayout,
-    uniforms: vk::Buffer,
     bindings: &[Binding],
 ) -> Result<vk::DescriptorSet> {
     let layouts = [layout];
     let info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts);
     // SAFETY: the pool and layout are live.
     let set = unsafe { device.allocate_descriptor_sets(&info)? }[0];
-    let buffer = [vk::DescriptorBufferInfo { buffer: uniforms, offset: 0, range: vk::WHOLE_SIZE }];
-    let describe = |b: &Binding| match *b {
-        Binding::Image(view) => {
-            let layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-            [vk::DescriptorImageInfo::default().image_view(view).image_layout(layout)]
-        }
-        Binding::Sampler(sampler) => [vk::DescriptorImageInfo::default().sampler(sampler)],
-    };
-    let images: Vec<_> = bindings.iter().map(describe).collect();
-    let mut writes = vec![
-        vk::WriteDescriptorSet::default()
-            .dst_set(set)
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-            .buffer_info(&buffer),
-    ];
-    for (i, (binding, info)) in bindings.iter().zip(&images).enumerate() {
-        let ty = match binding {
-            Binding::Image(_) => vk::DescriptorType::SAMPLED_IMAGE,
-            Binding::Sampler(_) => vk::DescriptorType::SAMPLER,
-        };
-        let write = vk::WriteDescriptorSet::default().dst_set(set).dst_binding(i as u32 + 1);
-        writes.push(write.descriptor_type(ty).image_info(info));
-    }
+    let write = |i: usize, ty| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(i as u32).descriptor_type(ty);
+    let buffers: Vec<_> = bindings
+        .iter()
+        .map(|b| match *b {
+            Binding::Uniforms(buffer) | Binding::Storage(buffer) => {
+                [vk::DescriptorBufferInfo { buffer, offset: 0, range: vk::WHOLE_SIZE }]
+            }
+            _ => Default::default(),
+        })
+        .collect();
+    let images: Vec<_> = bindings
+        .iter()
+        .map(|b| match *b {
+            Binding::Image(view) => {
+                let layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                [vk::DescriptorImageInfo::default().image_view(view).image_layout(layout)]
+            }
+            Binding::Sampler(sampler) => [vk::DescriptorImageInfo::default().sampler(sampler)],
+            _ => Default::default(),
+        })
+        .collect();
+    use vk::DescriptorType as D;
+    let writes: Vec<_> = (0..bindings.len())
+        .map(|i| match bindings[i] {
+            Binding::Uniforms(_) => write(i, D::UNIFORM_BUFFER).buffer_info(&buffers[i]),
+            Binding::Storage(_) => write(i, D::STORAGE_BUFFER).buffer_info(&buffers[i]),
+            Binding::Image(_) => write(i, D::SAMPLED_IMAGE).image_info(&images[i]),
+            Binding::Sampler(_) => write(i, D::SAMPLER).image_info(&images[i]),
+        })
+        .collect();
     // SAFETY: the set was just allocated, and everything it points at is live.
     unsafe { device.update_descriptor_sets(&writes, &[]) };
     Ok(set)
@@ -1225,26 +1314,29 @@ fn set_area(device: &ash::Device, cmd: vk::CommandBuffer, area: vk::Rect2D) {
     }
 }
 
-/// A buffer the CPU fills each frame with up to `capacity` instances, vertices or indices.
+/// A buffer the CPU fills each frame with up to `capacity` instances, vertices, indices or bones.
 fn instance_buffer<T>(device: &ash::Device, allocator: &mut Allocator, name: &str, capacity: usize) -> Result<Buffer> {
     let size = (capacity * size_of::<T>()) as u64;
-    let usage = vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER;
+    let usage =
+        vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER;
     Buffer::new(device, allocator, name, size, usage, MemoryLocation::CpuToGpu)
 }
 
-/// Replaces `buffer` if it cannot hold `count` instances. The GPU must be done with it.
+/// Replaces `buffer` if it cannot hold `count` instances, and says whether it did.
+/// The GPU must be done with it.
 fn grow<T>(
     device: &ash::Device,
     allocator: &mut Allocator,
     buffer: &mut Buffer,
     name: &str,
     count: usize,
-) -> Result<()> {
-    if buffer.size < (count * size_of::<T>()) as u64 {
+) -> Result<bool> {
+    let short = buffer.size < (count * size_of::<T>()) as u64;
+    if short {
         let new = instance_buffer::<T>(device, allocator, name, count.next_power_of_two())?;
         std::mem::replace(buffer, new).destroy(device, allocator);
     }
-    Ok(())
+    Ok(short)
 }
 
 fn upload_mesh(ctx: &Context, allocator: &mut Allocator, name: &str, mesh: &MeshData) -> Result<GpuMesh> {
@@ -1269,6 +1361,59 @@ fn upload_models(ctx: &Context, allocator: &mut Allocator, models: &[ModelMesh])
         indices: upload(ctx, allocator, "models", &indices, vk::BufferUsageFlags::INDEX_BUFFER)?,
         ranges,
     })
+}
+
+fn upload_figures(
+    ctx: &Context,
+    allocator: &mut Allocator,
+    layout: vk::DescriptorSetLayout,
+    figures: &[Figure],
+) -> Result<GpuFigures> {
+    let count = figures.len().max(1) as u32;
+    let sizes = [
+        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: count * 3 },
+        vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: count },
+    ];
+    let slants = ctx.sharpest_slants;
+    let info = vk::SamplerCreateInfo::default()
+        .mag_filter(vk::Filter::LINEAR)
+        .min_filter(vk::Filter::LINEAR)
+        .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .anisotropy_enable(slants > 1.0)
+        .max_anisotropy(slants)
+        .max_lod(vk::LOD_CLAMP_NONE);
+    // SAFETY: valid create infos on a live device.
+    let (sampler, pool) = unsafe {
+        let pool = vk::DescriptorPoolCreateInfo::default().max_sets(count).pool_sizes(&sizes);
+        (ctx.device.create_sampler(&info, None)?, ctx.device.create_descriptor_pool(&pool, None)?)
+    };
+    let (mut vertices, mut indices, mut all) = (Vec::new(), Vec::new(), Vec::new());
+    for f in figures {
+        let mut place = |m: &FigureMesh| {
+            let range = ModelRange {
+                first_index: indices.len() as u32,
+                index_count: m.indices.len() as u32,
+                first_vertex: vertices.len() as i32,
+            };
+            vertices.extend_from_slice(&m.vertices);
+            indices.extend_from_slice(&m.indices);
+            range
+        };
+        let details = f.details.iter().map(&mut place).collect();
+        let textures = [
+            upload_texture(ctx, allocator, "figure colour", vk::Format::R8G8B8A8_SRGB, &f.color)?,
+            upload_texture(ctx, allocator, "figure bumps", vk::Format::R8G8B8A8_UNORM, &f.normal)?,
+            upload_texture(ctx, allocator, "figure surface", vk::Format::R8G8B8A8_UNORM, &f.surface)?,
+        ];
+        let [color, normal, surface] = [0, 1, 2].map(|i| Binding::Image(textures[i].view));
+        let set = write_set(&ctx.device, pool, layout, &[color, normal, surface, Binding::Sampler(sampler)])?;
+        all.push(GpuFigure { details, textures, set });
+    }
+    let vertices = upload(ctx, allocator, "figures", &vertices, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+    let indices = upload(ctx, allocator, "figures", &indices, vk::BufferUsageFlags::INDEX_BUFFER)?;
+    Ok(GpuFigures { vertices, indices, all, sampler, pool })
 }
 
 /// Copies `data` into device-local memory through a staging buffer.

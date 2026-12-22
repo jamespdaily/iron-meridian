@@ -112,7 +112,7 @@ Vulkan 1.3 with dynamic rendering, synchronization2, descriptor indexing (bindle
 6. **Volumetrics:** froxel fog, smoke and steam, which matter a lot for the dieselpunk look.
 7. **GPU particles:** compute-simulated, lit and casting shadows.
 8. **Terrain:** a heightfield with clipmaps, blended materials, decals for tracks and scorch marks, and deformation.
-9. **Post-processing:** TAA or DLSS, bloom, tone mapping, colour grading, optional tilt-shift depth of field (the miniatures look).
+9. **Post-processing:** TAA or DLSS, bloom, tone mapping, colour grading.
 
 **Visual clarity tools** (built into the renderer):
 - a pass that draws team colour on the mask channel
@@ -214,10 +214,10 @@ Phase 4 lands in slices, each its own pull request: **lighting (4a)**, **Diesel 
 
 MSAA rather than TAA: it needs no motion vectors and never smears small moving units. That is revisited with DLSS, which replaces both. Cascades are the shadow path for every tier for now; ray-traced shadows come later as the high tier's. WGSL has no includes, so `build.rs` expands `//!use name` lines from `shaders/lib`. The debug panel shows each pass's GPU time. There are no quality settings yet.
 
-**4b, models.** Units and buildings are built in code from a small kit of bevelled plates, turned shapes, tracks and rods (`crates/game/src/models`), like the pieces of a tabletop miniature. That keeps the whole look in one language, reviewable in a diff, with no import pipeline yet. The renderer takes any mesh, so sculpted or generated ones can replace these one at a time.
+**4b, models.** Units and buildings are built in code from a small kit of bevelled plates, turned shapes, tracks and rods (`crates/game/src/models`). That keeps the whole look in one language, reviewable in a diff, with no import pipeline yet. The renderer takes any mesh, so sculpted or generated ones can replace these one at a time.
 
 - **Materials** are per vertex (colour, roughness, metal, glow, edge wear), with no textures. The shader adds dirt, streaks and chipped paint from noise in the model's own space, offset per copy so no two match. The owner's colour is mixed in by a per-vertex amount.
-- **Drawing** is one instanced draw per model, shared by the shadow, depth and scene passes. A tank is three models (hull, turret, gun) and a soldier three (body and two legs), so nothing needs a skeleton. There are no distance levels yet: the budget is 6,000 triangles a part, checked by a test.
+- **Drawing** is one instanced draw per model, shared by the shadow, depth and scene passes. A soldier is three models (body and two legs), so nothing needs a skeleton. There are no distance levels yet: the budget is 6,000 triangles a part, checked by a test.
 - **Pose** is worked out on the client (`pose.rs`) from how units move and what they shoot: heading, turret aim, recoil, stride. The simulation has no headings, and nothing here feeds back into it.
 - **Buildings** stand on the highest ground under them, on deep foundations, so a slope never swallows one. Clicks test against the same height.
 
@@ -246,9 +246,17 @@ Two passes join the list in 4a: ground marks first, only when there are new ones
 - **The line.** What a building makes is a row of crates on a belt. Each queued unit has a number in the simulation, so clicking a crate cancels that one and not whatever has taken its place by the time the order arrives.
 - **Marks over the world** (health, capture rings, rally points, the selection box) are drawn on the same canvas. Red means enemy or danger and nothing else.
 - **The client** is split by what it answers for: `play.rs` is the match and its orders, `front.rs` the screens, `capture.rs` screenshots and films, `app.rs` the window and input. egui draws only the debug panel.
-- **Art** in `data/ui/art` is finished pictures: the unit cards are renders of the game's models put through a halftone. There is no tool for that in the repository, so changing a model means making its card again by hand.
+- **Art** in `data/ui/art` is finished pictures: the unit cards are renders put through a halftone. `art/figures/card.py` prints a finished figure's; the cards of units still built in code were made by hand.
 
 While a menu is up the world behind it is still drawn, though nothing shows. There is no settings screen yet.
+
+**Figures.** Finished units replace the models of 4b one at a time, the Foreman tank first. Each is a script in `art/figures` that builds it in Blender with every bolt modelled, then bakes that onto a lighter mesh with textures. The results are kept in `data/figures`, so building the game needs no Blender.
+
+- **Bones** move the parts (`figure.rs` in the game). Wheels turn as far as the tank has travelled, the turret and gun follow the pose, and spots such as the muzzle are named in the figure's file rather than typed into the code.
+- **Tracks** are one link drawn 68 times a side. Every corner knows the way to the same corner of the next link, and the shader slides it along by how far the tank has gone.
+- **Three versions** of each mesh are switched by how many pixels a metre covers. All copies of one version are a single draw, shared by the shadow, depth and scene passes.
+- **The owner's colour** is painted in under the dirt and wear, so a red tank is as muddy as a green one.
+- Textures are not block-compressed yet: a figure's three take about 64 MB of video memory. The cooker in section 9 is where that belongs.
 
 ## 16. Open technical questions
 

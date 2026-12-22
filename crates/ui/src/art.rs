@@ -38,6 +38,62 @@ pub struct Texture {
     pub levels: Vec<Vec<u8>>,
 }
 
+impl Texture {
+    /// RGBA `texels` and every halving of them down to a single one. Colours
+    /// in sRGB are averaged as light; opacity and other numbers as they are.
+    pub fn halved(size: (u32, u32), texels: Vec<u8>, srgb: bool) -> Texture {
+        let shades = Shades::new();
+        let mut levels = vec![texels];
+        let (mut w, mut h) = size;
+        while w.max(h) > 1 {
+            let (from, wide, tall) = (&levels[levels.len() - 1], w, h);
+            (w, h) = ((w / 2).max(1), (h / 2).max(1));
+            let mut next = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let four = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| {
+                        let (x, y) = ((2 * x + i).min(wide - 1), (2 * y + j).min(tall - 1));
+                        ((y * wide + x) * 4) as usize
+                    });
+                    for c in 0..4 {
+                        let sum: u32 = four.iter().map(|p| from[p + c] as u32).sum();
+                        let light = || shades.average(four.map(|p| from[p + c]));
+                        next.push(if srgb && c < 3 { light() } else { ((sum + 2) / 4) as u8 });
+                    }
+                }
+            }
+            levels.push(next);
+        }
+        Texture { size, levels }
+    }
+}
+
+/// Tables that average sRGB bytes as light.
+struct Shades {
+    linear: Vec<f32>,
+    srgb: Vec<u8>,
+}
+
+impl Shades {
+    const FINE: usize = 1 << 13;
+
+    fn new() -> Shades {
+        let fine = Shades::FINE as f32;
+        Shades {
+            linear: (0..256).map(|v| to_linear(v as f32 / 255.0)).collect(),
+            srgb: (0..=Shades::FINE).map(|v| (to_srgb(v as f32 / fine) * 255.0).round() as u8).collect(),
+        }
+    }
+
+    fn encode(&self, light: f32) -> u8 {
+        self.srgb[(light * Shades::FINE as f32 + 0.5) as usize]
+    }
+
+    fn average(&self, four: [u8; 4]) -> u8 {
+        self.encode(four.iter().map(|v| self.linear[*v as usize]).sum::<f32>() / 4.0)
+    }
+}
+
 pub struct Art {
     slots: HashMap<String, Slot>,
     fonts: HashMap<String, Font>,
@@ -136,10 +192,7 @@ fn halve(path: &Path) -> Result<Halved> {
     let mut raw = vec![0; decoder.output_buffer_size().context("too large")?];
     decoder.read_image(&mut raw)?;
 
-    let linear: Vec<f32> = (0..256).map(|v| to_linear(v as f32 / 255.0)).collect();
-    const FINE: usize = 1 << 13;
-    let srgb: Vec<u8> = (0..=FINE).map(|v| (to_srgb(v as f32 / FINE as f32) * 255.0).round() as u8).collect();
-    let encode = |c: f32| srgb[(c * FINE as f32 + 0.5) as usize];
+    let shades = Shades::new();
 
     // Sizes with a margin come out whole however often they are halved.
     let round_up = |v: u32| (v + MARGIN).next_multiple_of(MARGIN);
@@ -155,7 +208,7 @@ fn halve(path: &Path) -> Result<Halved> {
             let alpha = if channels == 4 { from[3] } else { 255 };
             for c in 0..3 {
                 let v = from[c];
-                to[c] = if alpha == 255 { v } else { encode(linear[v as usize] * alpha as f32 / 255.0) };
+                to[c] = if alpha == 255 { v } else { shades.encode(shades.linear[v as usize] * alpha as f32 / 255.0) };
             }
             to[3] = alpha;
         }
@@ -170,7 +223,7 @@ fn halve(path: &Path) -> Result<Halved> {
                 let four = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| (((2 * y + j) * pw + 2 * x + i) * 4) as usize);
                 let to = &mut next[((y * w + x) * 4) as usize..][..4];
                 for c in 0..3 {
-                    to[c] = encode(four.iter().map(|p| linear[previous[p + c] as usize]).sum::<f32>() / 4.0);
+                    to[c] = shades.average(four.map(|p| previous[p + c]));
                 }
                 to[3] = (four.iter().map(|p| previous[p + 3] as u32).sum::<u32>() / 4) as u8;
             }
@@ -206,4 +259,21 @@ fn load_letters(files: &[(String, PathBuf)]) -> Result<(HashMap<String, Font>, T
     }
     let fonts = files.iter().map(|(name, _)| name.clone()).zip(parsed.into_iter().map(|(font, _)| font)).collect();
     Ok((fonts, Texture { size, levels: vec![sheet] }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn halving_averages_light_but_not_opacity() {
+        let black_and_white = [[0, 0, 0, 0], [255, 255, 255, 200]].concat();
+        let light = Texture::halved((2, 1), black_and_white.clone(), true);
+        // Half the light of white is 188 in sRGB.
+        assert_eq!(light.levels, [black_and_white.clone(), vec![188, 188, 188, 100]]);
+        let plain = Texture::halved((2, 1), black_and_white, false);
+        assert_eq!(plain.levels[1], [128, 128, 128, 100]);
+        let odd = Texture::halved((5, 3), vec![9; 5 * 3 * 4], false);
+        assert_eq!(odd.levels.iter().map(Vec::len).collect::<Vec<_>>(), [60, 8, 4]);
+    }
 }

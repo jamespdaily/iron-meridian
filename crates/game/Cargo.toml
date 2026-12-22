@@ -16,18 +16,22 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+bytemuck.workspace = true
 egui-winit.workspace = true
 env_logger.workspace = true
-glam.workspace = true
+glam = { workspace = true, features = ["serde"] }
 im-audio.workspace = true
 im-core.workspace = true
 im-ecs.workspace = true
 im-render.workspace = true
 im-sim.workspace = true
 im-ui.workspace = true
+image-webp.workspace = true
 log.workspace = true
 png.workspace = true
 profiling.workspace = true
+ron.workspace = true
+serde.workspace = true
 tracy-client = { workspace = true, optional = true }
 winit.workspace = true
 

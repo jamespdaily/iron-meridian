@@ -1,23 +1,25 @@
 //! Every model in the game and the number the renderer knows it by.
 //!
-//! Models are built in code from [`kit`] parts until the art pipeline can
-//! bring in authored ones. The renderer only sees meshes, so the two can mix.
+//! Finished units are [`Figure`]s made by the scripts in `art/figures`. The
+//! rest are still [`Model`]s, built in code from [`kit`] parts.
 
 mod bloc;
 mod field;
+mod figure;
 pub mod kit;
 
 use glam::Vec3;
 use im_render::ModelMesh;
 use im_sim::BuildingKind;
+use std::path::Path;
+use std::sync::LazyLock;
+
+pub use figure::Skeleton;
 
 /// One mesh. A unit with parts that move apart is several.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Model {
-    TankHull,
-    TankTurret,
-    TankGun,
     Truck,
     Soldier,
     /// One leg, hanging from the hip at the origin.
@@ -37,10 +39,7 @@ pub enum Model {
 }
 
 impl Model {
-    pub const ALL: [Model; 14] = [
-        Model::TankHull,
-        Model::TankTurret,
-        Model::TankGun,
+    pub const ALL: [Model; 11] = [
         Model::Truck,
         Model::Soldier,
         Model::SoldierLeg,
@@ -57,9 +56,6 @@ impl Model {
     fn build(self) -> ModelMesh {
         let mut k = kit::Kit::new();
         match self {
-            Model::TankHull => bloc::tank_hull(&mut k),
-            Model::TankTurret => bloc::tank_turret(&mut k),
-            Model::TankGun => bloc::tank_gun(&mut k),
             Model::Truck => bloc::truck(&mut k),
             Model::Soldier => bloc::soldier(&mut k),
             Model::SoldierLeg => bloc::soldier_leg(&mut k),
@@ -81,8 +77,45 @@ pub fn all() -> Vec<ModelMesh> {
     Model::ALL.iter().map(|m| m.build()).collect()
 }
 
-/// Where a tank's turret turns and its gun pivots, from the hull's origin on the ground.
-pub use bloc::{GUN_PIVOT, HIP, HQ_LAMP, PUMP_PIVOT, TURRET_PIVOT};
+pub use bloc::{HIP, HQ_LAMP, PUMP_PIVOT};
+
+/// A textured unit with bones, and the number the renderer knows it by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Figure {
+    /// The Diesel Bloc's main tank.
+    Foreman,
+}
+
+macro_rules! skeleton {
+    ($name:literal) => {{
+        static READ: LazyLock<Skeleton> =
+            LazyLock::new(|| Skeleton::read(include_str!(concat!("../../../../data/figures/", $name, ".ron"))));
+        &READ
+    }};
+}
+
+impl Figure {
+    pub const ALL: [Figure; 1] = [Figure::Foreman];
+
+    /// What its files are called.
+    fn name(self) -> &'static str {
+        match self {
+            Figure::Foreman => "foreman",
+        }
+    }
+
+    pub fn skeleton(self) -> &'static Skeleton {
+        match self {
+            Figure::Foreman => skeleton!("foreman"),
+        }
+    }
+}
+
+/// Loads every figure from the `data` folder, in the order of [`Figure`]'s numbers.
+pub fn figures(data: &Path) -> anyhow::Result<Vec<im_render::Figure>> {
+    Figure::ALL.iter().map(|f| f.skeleton().load(&data.join("figures"), f.name())).collect()
+}
 
 /// A building's height to its main roof, for picking and for rising out of the ground.
 pub fn building_height(kind: BuildingKind) -> f32 {
@@ -93,10 +126,7 @@ pub fn building_height(kind: BuildingKind) -> f32 {
     }
 }
 
-/// Where a tank's gun ends when it is level, turned with the turret, from the hull's origin.
-pub const TANK_MUZZLE: Vec3 = Vec3::new(0.0, 1.64, 2.45);
 pub const SOLDIER_MUZZLE: Vec3 = Vec3::new(0.02, 1.22, 1.15);
-pub const TANK_EXHAUSTS: [Vec3; 2] = [Vec3::new(0.42, 1.78, -1.38), Vec3::new(-0.42, 1.78, -1.38)];
 pub const TRUCK_EXHAUST: [Vec3; 1] = [Vec3::new(0.44, 1.98, -0.03)];
 /// The top of the refinery's flare stack.
 pub const FLARE: Vec3 = Vec3::new(3.4, 7.7, 0.35);
@@ -125,6 +155,7 @@ pub fn building_full_height(kind: BuildingKind) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::Affine3A;
 
     fn bounds(m: &ModelMesh) -> (Vec3, Vec3) {
         let points = m.vertices.iter().map(|v| Vec3::from(v.position));
@@ -180,8 +211,73 @@ mod tests {
 
     #[test]
     fn units_carry_their_owners_colour() {
-        for m in [Model::TankHull, Model::TankTurret, Model::Truck, Model::Soldier, Model::Hq, Model::Mast] {
+        for m in [Model::Truck, Model::Soldier, Model::Hq, Model::Mast] {
             assert!(m.build().vertices.iter().any(|v| v.color[3] > 0.9), "{m:?} shows no owner");
         }
+    }
+
+    /// The figures as the game loads them.
+    fn loaded() -> Vec<im_render::Figure> {
+        for (i, f) in Figure::ALL.iter().enumerate() {
+            assert_eq!(*f as usize, i);
+        }
+        figures(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data")).unwrap()
+    }
+
+    #[test]
+    fn figures_are_whole_and_within_budget() {
+        for (kind, figure) in Figure::ALL.iter().zip(loaded()) {
+            let bones = kind.skeleton().pose(Affine3A::IDENTITY, 0.0, &[]).len();
+            let budgets = match kind {
+                Figure::Foreman => [75_000, 30_000, 15_000],
+            };
+            assert_eq!(figure.details.len(), budgets.len());
+            for (mesh, budget) in figure.details.iter().zip(budgets) {
+                let triangles = mesh.indices.len() / 3;
+                assert!((1..=budget).contains(&triangles), "{kind:?} has {triangles} triangles");
+                assert!(mesh.indices.iter().all(|i| (*i as usize) < mesh.vertices.len()));
+                for v in &mesh.vertices {
+                    assert!(v.position.iter().all(|c| c.abs() < 10.0), "{kind:?} at {:?}", v.position);
+                    assert_eq!(v.weights.iter().map(|w| *w as u32).sum::<u32>(), 255);
+                    assert!(v.bones.iter().all(|b| (*b as usize) < bones));
+                    let normal = Vec3::from_array([v.normal[0], v.normal[1], v.normal[2]].map(|c| c as f32 / 32767.0));
+                    assert!((normal.length() - 1.0).abs() < 1e-2, "{kind:?} normal {normal}");
+                }
+            }
+            for texture in [&figure.color, &figure.normal, &figure.surface] {
+                assert_eq!(texture.size, figure.color.size);
+                assert_eq!(texture.levels.last().unwrap().len(), 4, "halved down to one texel");
+            }
+            let painted = figure.color.levels[0].as_chunks::<4>().0.iter().filter(|p| p[3] > 128).count();
+            assert!(painted * 5 > figure.color.levels[0].len() / 4, "{kind:?} shows little of its owner");
+        }
+    }
+
+    #[test]
+    fn a_tank_stands_on_its_tracks() {
+        let tank = &loaded()[Figure::Foreman as usize].details[0];
+        let low = tank.vertices.iter().map(|v| v.position[1]).fold(f32::MAX, f32::min);
+        assert!(low.abs() < 0.05, "its lowest point is at {low} m");
+    }
+
+    #[test]
+    fn a_tracks_links_follow_one_another() {
+        let tank = &loaded()[Figure::Foreman as usize].details[0];
+        let links = tank.vertices.iter().map(|v| v.slide.map(half_to_f32)).filter(|s| s[..3] != [0.0; 3]);
+        let mut count = 0;
+        for [x, y, z, _] in links {
+            let far = Vec3::new(x, y, z).length();
+            let link = Figure::Foreman.skeleton().link();
+            // Corners on the outside of a bend go further than those inside it.
+            assert!((0.2..2.0).contains(&(far / link)), "{far} m to the next link, {link} m on");
+            count += 1;
+        }
+        assert!(count > 1000, "only {count} corners belong to tracks");
+    }
+
+    fn half_to_f32(h: u16) -> f32 {
+        let (sign, exponent, rest) = (h >> 15, (h >> 10 & 31) as i32, (h & 1023) as f32 / 1024.0);
+        let size = if exponent == 0 { rest * 2f32.powi(-14) } else { (1.0 + rest) * 2f32.powi(exponent - 15) };
+        if sign == 1 { -size } else { size }
     }
 }

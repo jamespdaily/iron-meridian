@@ -11,8 +11,14 @@ use im_sim::{
 const CELLS: u32 = 64;
 
 fn world(units_per_player: u32) -> World {
-    let config =
-        SimConfig { seed: 5, units_per_player, terrain_cells: CELLS, cell_size: Fixed::from_int(2), bases: true };
+    let config = SimConfig {
+        seed: 5,
+        units_per_player,
+        tanks_per_player: 0,
+        terrain_cells: CELLS,
+        cell_size: Fixed::from_int(2),
+        bases: true,
+    };
     let side = CELLS + 1;
     World::with_terrain(
         &config,

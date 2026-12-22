@@ -1,0 +1,35 @@
+// Written by art/figures/bake.py; edit the figure's script instead.
+(
+    bones: [
+        (name: "root", parent: None, at: (0.0, 0.0, 0.0), roll: None),
+        (name: "wheel.l0", parent: Some(0), at: (1.0296, 0.3240, -1.2384), roll: Some(0.2592)),
+        (name: "wheel.l1", parent: Some(0), at: (1.0296, 0.3240, -0.7488), roll: Some(0.2592)),
+        (name: "wheel.l2", parent: Some(0), at: (1.0296, 0.3240, -0.2592), roll: Some(0.2592)),
+        (name: "wheel.l3", parent: Some(0), at: (1.0296, 0.3240, 0.2304), roll: Some(0.2592)),
+        (name: "wheel.l4", parent: Some(0), at: (1.0296, 0.3240, 0.7200), roll: Some(0.2592)),
+        (name: "wheel.l5", parent: Some(0), at: (1.0296, 0.3240, 1.2096), roll: Some(0.2592)),
+        (name: "sprocket.l", parent: Some(0), at: (1.0080, 0.5184, 1.7424), roll: Some(0.2448)),
+        (name: "idler.l", parent: Some(0), at: (1.0080, 0.4896, -1.6992), roll: Some(0.2376)),
+        (name: "wheel.r0", parent: Some(0), at: (-1.0296, 0.3240, -1.2384), roll: Some(0.2592)),
+        (name: "wheel.r1", parent: Some(0), at: (-1.0296, 0.3240, -0.7488), roll: Some(0.2592)),
+        (name: "wheel.r2", parent: Some(0), at: (-1.0296, 0.3240, -0.2592), roll: Some(0.2592)),
+        (name: "wheel.r3", parent: Some(0), at: (-1.0296, 0.3240, 0.2304), roll: Some(0.2592)),
+        (name: "wheel.r4", parent: Some(0), at: (-1.0296, 0.3240, 0.7200), roll: Some(0.2592)),
+        (name: "wheel.r5", parent: Some(0), at: (-1.0296, 0.3240, 1.2096), roll: Some(0.2592)),
+        (name: "sprocket.r", parent: Some(0), at: (-1.0080, 0.5184, 1.7424), roll: Some(0.2448)),
+        (name: "idler.r", parent: Some(0), at: (-1.0080, 0.4896, -1.6992), roll: Some(0.2376)),
+        (name: "turret", parent: Some(0), at: (0.0000, 1.1520, 0.1440), roll: None),
+        (name: "gun", parent: Some(17), at: (0.0000, 1.4688, 0.9360), roll: None),
+    ],
+    details: [
+        (vertices: 96859, indices: 205440),
+        (vertices: 45337, indices: 78588),
+        (vertices: 30153, indices: 43515),
+    ],
+    points: {
+        "exhaust.r": (bone: 0, at: (-0.5760, 2.0160, -2.0160)),
+        "exhaust.l": (bone: 0, at: (0.5760, 2.0160, -2.0160)),
+        "muzzle": (bone: 18, at: (0.0000, 1.4688, 3.0240)),
+    },
+    link: Some(0.12776),
+)

@@ -21,6 +21,8 @@ struct Surface {
     metallic: f32,
     // Light it gives off itself.
     emissive: vec3<f32>,
+    // How much of the sky its own folds and corners let in, 0 to 1.
+    openness: f32,
 }
 
 const PI = 3.14159265;
@@ -78,6 +80,16 @@ fn fresnel(f0: vec3<f32>, cos_theta: f32) -> vec3<f32> {
     return f0 + (1.0 - f0) * pow(max(1.0 - cos_theta, 0.0), 5.0);
 }
 
+// How much sky light a surface in a corner shows, given what share of the sky
+// it sees: more than that share, because its neighbours pass light on
+// (Jimenez's fit).
+fn passed_on(open: f32, albedo: vec3<f32>) -> vec3<f32> {
+    let a = 2.0404 * albedo - 0.3324;
+    let b = -4.7951 * albedo + 0.6417;
+    let c = 2.7552 * albedo + 0.6903;
+    return max(vec3<f32>(open), ((open * a + b) * open + c) * open);
+}
+
 // Light leaving `s` towards the camera. `pixel` is the fragment's position on screen.
 fn light(s: Surface, world: vec3<f32>, geometric_normal: vec3<f32>, pixel: vec4<f32>) -> vec3<f32> {
     let v = normalize(frame.camera_pos.xyz - world);
@@ -115,9 +127,11 @@ fn light(s: Surface, world: vec3<f32>, geometric_normal: vec3<f32>, pixel: vec4<
     }
 
     // The sky: diffuse from the hemisphere the surface faces, and a blurred reflection.
-    let occlusion = textureLoad(ambient_occlusion, vec2<i32>(pixel.xy), 0).r;
-    let hemisphere = mix(vec3<f32>(0.13, 0.105, 0.08), vec3<f32>(0.30, 0.34, 0.41), s.normal.y * 0.5 + 0.5);
-    color += diffuse * hemisphere * occlusion;
+    // Both occlusions find the same folds, so the deeper one counts, not both.
+    let occlusion = min(textureLoad(ambient_occlusion, vec2<i32>(pixel.xy), 0).r, s.openness);
+    // From below comes sunlight off the ground.
+    let hemisphere = mix(vec3<f32>(0.40, 0.32, 0.22), vec3<f32>(0.47, 0.53, 0.64), s.normal.y * 0.5 + 0.5);
+    color += diffuse * hemisphere * passed_on(occlusion, diffuse);
     let r = reflect(-v, s.normal);
     let blurred = mix(sky_radiance(r), hemisphere, s.roughness);
     // Karis's fit for how much of the environment a rough surface reflects.

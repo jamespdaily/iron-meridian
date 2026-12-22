@@ -4,11 +4,12 @@
 //! (lavapipe) with the validation layer on; run them locally with
 //! `cargo test -p im-render -- --ignored`.
 
+use bytemuck::Zeroable;
 use glam::camera::rh::{proj::directx, view};
 use glam::{Affine3A, Mat4, Quat, Vec3, vec2};
 use im_render::{
-    DrawList, EguiFrame, Light, Mark, ModelInstance, ModelMesh, ModelVertex, Particle, Renderer, SceneView, Target,
-    UiFrame, egui, mesh,
+    DrawList, EguiFrame, Figure, FigureCopy, FigureMesh, FigureVertex, Light, Mark, ModelInstance, ModelMesh,
+    ModelVertex, Particle, Renderer, SceneView, Target, Texture, UiFrame, egui, mesh,
 };
 use im_ui::{Art, Brush, Canvas, Color};
 
@@ -56,10 +57,14 @@ fn boxes(all: impl IntoIterator<Item = (Vec3, f32, [f32; 3])>) -> DrawList {
 }
 
 fn renderer() -> Renderer {
+    renderer_with(&[])
+}
+
+fn renderer_with(figures: &[Figure]) -> Renderer {
     let _ = env_logger::builder().is_test(true).try_init();
     // A flat 32 m square at height 0.
     let ground = mesh::heightfield(&vec![0.0; 17 * 17], 16, 2.0);
-    let r = Renderer::new(Target::Offscreen { size: (W, H) }, &ground, &[ModelMesh::default(), cube()])
+    let r = Renderer::new(Target::Offscreen { size: (W, H) }, &ground, &[ModelMesh::default(), cube()], figures)
         .expect("a Vulkan device");
     if std::env::var("IM_VALIDATION").as_deref() == Ok("1") {
         assert!(r.validation_enabled(), "IM_VALIDATION=1 but the validation layer did not load");
@@ -349,4 +354,75 @@ fn draws_the_games_ui_in_its_own_colours_and_clips_it() {
     let stem = row(85, 8, 40).filter(|p| lit(*p)).count();
     assert!((4..14).contains(&stem), "an I is one stem across: {stem} bright pixels");
     assert_eq!(r.validation_errors(), 0);
+}
+
+/// Two 2 m boxes with a bone each, all owner's paint. The right-hand one is a
+/// track whose next link is 2 m higher.
+fn two_boxes() -> Figure {
+    let cube = cube();
+    let mut mesh = FigureMesh::default();
+    for (bone, x) in [(0, -2.0), (1, 2.0)] {
+        let first = mesh.vertices.len() as u32;
+        mesh.vertices.extend(cube.vertices.iter().map(|v| {
+            let [a, b, c] = v.normal.map(|n| (n * 32767.0) as i16);
+            FigureVertex {
+                position: [v.position[0] * 2.0 + x, v.position[1] * 2.0, v.position[2] * 2.0],
+                normal: [a, b, c, 0],
+                tangent: [b, c, a, 32767],
+                bones: [bone, 0, 0, 0],
+                weights: [255, 0, 0, 0],
+                // 2.0 as a half-precision float.
+                slide: [0, if bone == 1 { 0x4000 } else { 0 }, 0, 0],
+                slide_normal: [v.normal[0], v.normal[1], v.normal[2], 0.0].map(|n| (n * 127.0) as i8),
+                ..FigureVertex::zeroed()
+            }
+        }));
+        mesh.indices.extend(cube.indices.iter().map(|i| first + i));
+    }
+    let plain = |texel: [u8; 4]| Texture { size: (1, 1), levels: vec![texel.to_vec()] };
+    Figure {
+        details: vec![mesh],
+        color: plain([127, 127, 127, 255]),
+        normal: plain([128, 128, 0, 255]),
+        surface: plain([255, 200, 0, 255]),
+    }
+}
+
+#[test]
+#[ignore = "needs a Vulkan device; CI runs it on lavapipe"]
+fn a_figure_wears_its_owners_paint_and_moves_with_its_bones_and_tracks() {
+    let mut r = renderer_with(&[two_boxes()]);
+    let view = camera_looking_at(Vec3::new(16.0, 1.0, 16.0), Vec3::new(16.0, 6.0, 30.0));
+    let mut red = |up: [f32; 2], links: f32| {
+        let mut list = DrawList::default();
+        let position = Vec3::new(16.0, 1.0, 16.0);
+        let team = [0.8, 0.05, 0.03];
+        let copy = FigureCopy { position, team, links, tint: [0.0; 4], seed: 0.0 };
+        let bones = up.map(|y| Affine3A::from_translation(position + Vec3::Y * y));
+        list.push_figure(0, copy, &bones);
+        r.render(&view, &mut list, None).unwrap();
+        let pixels = r.read_pixels().unwrap();
+        assert_eq!(r.validation_errors(), 0);
+        // The middle row of what is red, in the left and right halves of the picture.
+        [0..W / 2, W / 2..W].map(|columns| {
+            let rows = (0..H).flat_map(|y| columns.clone().map(move |x| (x, y)));
+            let red: Vec<u32> = rows
+                .filter(|(x, y)| {
+                    let [r, g, b, _] = pixel(&pixels, *x, *y).map(u32::from);
+                    r > 60 && r > 2 * g.max(b)
+                })
+                .map(|(_, y)| y)
+                .collect();
+            assert!(red.len() > 100, "each half shows a red box");
+            red.iter().sum::<u32>() as f32 / red.len() as f32
+        })
+    };
+    let [left, right] = red([0.0, 0.0], 0.0);
+    assert!((left - right).abs() < 3.0, "side by side: {left} {right}");
+    let [stays, lifted] = red([0.0, 2.0], 0.0);
+    assert!((stays - left).abs() < 3.0 && lifted < right - 10.0, "only the second bone rose: {stays} {lifted}");
+    let [stays, slid] = red([0.0, 0.0], 0.5);
+    assert!((stays - left).abs() < 3.0 && slid < right - 5.0, "only the track slid: {stays} {slid}");
+    let [_, round] = red([0.0, 0.0], 3.0);
+    assert!((round - right).abs() < 1.0, "a whole number of links looks the same");
 }

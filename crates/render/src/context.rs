@@ -21,6 +21,8 @@ pub struct Context {
     pub queue: vk::Queue,
     /// Nanoseconds per GPU timestamp tick; `None` if the queue has no timestamps.
     pub timestamp_period: Option<f32>,
+    /// How many samples a texture seen at a slant may take; 1 where the GPU can't.
+    pub sharpest_slants: f32,
 }
 
 pub struct Surface {
@@ -96,7 +98,13 @@ impl Context {
             if surface.is_some() { vec![khr::swapchain::NAME.as_ptr()] } else { vec![] };
         let mut features13 =
             vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true);
+        // SAFETY: a plain query on a live instance.
+        let has = unsafe { instance.get_physical_device_features(physical) };
+        // Textures seen at a slant stay sharp where the GPU can do it.
+        let sharp_slants = has.sampler_anisotropy == vk::TRUE;
+        let features = vk::PhysicalDeviceFeatures::default().sampler_anisotropy(sharp_slants);
         let info = vk::DeviceCreateInfo::default()
+            .enabled_features(&features)
             .queue_create_infos(&queues)
             .enabled_extension_names(&device_extensions)
             .push_next(&mut features13);
@@ -106,10 +114,11 @@ impl Context {
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
 
         // SAFETY: plain queries on a live instance.
-        let timestamp_period = unsafe {
+        let (timestamp_period, sharpest_slants) = unsafe {
             let family = instance.get_physical_device_queue_family_properties(physical)[queue_family as usize];
             let limits = instance.get_physical_device_properties(physical).limits;
-            (family.timestamp_valid_bits > 0).then_some(limits.timestamp_period)
+            let sharpest = if sharp_slants { limits.max_sampler_anisotropy.min(8.0) } else { 1.0 };
+            ((family.timestamp_valid_bits > 0).then_some(limits.timestamp_period), sharpest)
         };
 
         Ok(Context {
@@ -123,6 +132,7 @@ impl Context {
             queue_family,
             queue,
             timestamp_period,
+            sharpest_slants,
         })
     }
 

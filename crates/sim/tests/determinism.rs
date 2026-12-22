@@ -4,10 +4,17 @@
 use im_core::{FVec2, Fixed};
 use im_ecs::Entity;
 use im_sim::ai::PushAi;
-use im_sim::{Command, CommandSchedule, Order, PlayerId, SimConfig, World};
+use im_sim::{Command, CommandSchedule, Order, PlayerId, SimConfig, Snapshot, UnitKind, World};
 
 fn config(seed: u64) -> SimConfig {
-    SimConfig { seed, units_per_player: 150, terrain_cells: 64, cell_size: Fixed::from_int(2), bases: false }
+    SimConfig {
+        seed,
+        units_per_player: 150,
+        tanks_per_player: 0,
+        terrain_cells: 64,
+        cell_size: Fixed::from_int(2),
+        bases: false,
+    }
 }
 
 fn units_of(world: &World, player: PlayerId) -> Vec<Entity> {
@@ -80,6 +87,7 @@ fn golden_battle_hash_is_identical_on_every_platform() {
     let mut world = World::new(&SimConfig {
         seed: 9,
         units_per_player: 40,
+        tanks_per_player: 0,
         terrain_cells: 48,
         cell_size: Fixed::from_int(2),
         bases: false,
@@ -99,8 +107,14 @@ const GOLDEN_BATTLE_HASH: u64 = 0x38c0_d232_d2fb_76e5;
 /// fight for three minutes.
 #[test]
 fn golden_skirmish_hash_is_identical_on_every_platform() {
-    let config =
-        SimConfig { seed: 4, units_per_player: 6, terrain_cells: 96, cell_size: Fixed::from_int(2), bases: true };
+    let config = SimConfig {
+        seed: 4,
+        units_per_player: 6,
+        tanks_per_player: 0,
+        terrain_cells: 96,
+        cell_size: Fixed::from_int(2),
+        bases: true,
+    };
     let mut world = World::new(&config);
     let start = world.units().len();
     let ais = [PushAi::new(0), PushAi::new(1)];
@@ -115,6 +129,21 @@ fn golden_skirmish_hash_is_identical_on_every_platform() {
     assert_eq!(world.state_hash(), GOLDEN_SKIRMISH_HASH, "got {:#018x}", world.state_hash());
 }
 const GOLDEN_SKIRMISH_HASH: u64 = 0xa6e0_ea1b_ac8c_fc9f;
+
+#[test]
+fn asked_for_tanks_stand_between_their_army_and_the_enemy() {
+    let world = World::new(&SimConfig { tanks_per_player: 3, units_per_player: 5, ..config(3) });
+    let mut view = Snapshot::default();
+    world.snapshot(&mut view);
+    let front = |player: u8, kind: UnitKind| -> Vec<f32> {
+        view.units.iter().filter(|u| (u.owner, u.kind) == (player, kind)).map(|u| u.position[0]).collect()
+    };
+    for (player, towards) in [(0, 1.0), (1, -1.0)] {
+        let (men, tanks) = (front(player, UnitKind::Rifleman), front(player, UnitKind::Tank));
+        assert_eq!((men.len(), tanks.len()), (5, 3));
+        assert!(tanks.iter().all(|t| men.iter().all(|m| t * towards > m * towards)), "{tanks:?} behind {men:?}");
+    }
+}
 
 #[test]
 fn armies_start_on_opposite_halves_and_stand_still() {

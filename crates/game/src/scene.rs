@@ -1,21 +1,21 @@
 //! Turns simulation snapshots into what the renderer draws.
 
-use crate::models::{self, GUN_PIVOT, HIP, HQ_LAMP, Model, PUMP_PIVOT, TURRET_PIVOT};
+use crate::models::{self, Figure, HIP, HQ_LAMP, Model, PUMP_PIVOT};
 use crate::pose::{Pose, Poses};
 use glam::{Affine3A, Quat, Vec2, Vec3};
 use im_ecs::Entity;
-use im_render::{DrawList, MeshData, ModelInstance, mesh};
-use im_sim::{BuildingKind, BuildingView, PlayerId, Snapshot, Terrain, UnitKind};
+use im_render::{DrawList, FigureCopy, MeshData, ModelInstance, mesh};
+use im_sim::{BuildingKind, BuildingView, PlayerId, Snapshot, Terrain, UnitKind, UnitView};
 use std::f32::consts::FRAC_PI_2;
 
 /// Army colours by owner (linear RGB): olive drab, oxide red.
-const OWNER_COLORS: [[f32; 3]; 2] = [[0.125, 0.145, 0.045], [0.32, 0.040, 0.022]];
+const OWNER_COLORS: [[f32; 3]; 2] = [[0.080, 0.090, 0.032], [0.135, 0.017, 0.011]];
 /// Laid over a selected building, and how strongly.
 const SELECTED_TINT: [f32; 4] = [0.9, 0.6, 0.25, 0.035];
 /// The building being placed: where it may go, and where it may not.
 const GHOST_TINTS: [[f32; 4]; 2] = [[0.08, 0.6, 0.14, 0.75], [0.7, 0.05, 0.03, 0.75]];
-/// Radius of the ring under a selected unit, against its size.
-const RING_SIZE: f32 = 0.66;
+/// How far a tank's gun slides back as it fires, in metres.
+const GUN_SLIDE: f32 = 0.32;
 /// How far along a site looks when work has just begun, so it shows at once.
 const SITE_START: f32 = 0.12;
 /// The banner of a capture point nobody holds.
@@ -148,40 +148,72 @@ pub fn draw_units(
         centres.push(centre);
         let at = Vec2::new(centre.x, centre.z);
         let (foot, slope) = footing(terrain, at, unit.size);
-        let mut add = |model: Model, place: Affine3A, travel: f32| {
-            let mut copy = ModelInstance::new(place, owner_color(unit.owner));
-            copy.team[3] = travel;
-            copy.seed = seed(unit.entity);
-            out.push(model as u32, copy);
-        };
-        draw_unit(unit.kind, foot, slope, &poses.at(unit.entity, alpha), &mut add);
+        let look = Look::of(unit);
+        draw_unit(unit.kind, foot, slope, &poses.at(unit.entity, alpha), &look, out);
         if selected(unit.entity) {
-            let size = Vec3::new(unit.size * RING_SIZE, 1.0, unit.size * RING_SIZE);
-            add(Model::Ring, Affine3A::from_scale_rotation_translation(size, slope, foot + Vec3::Y * 0.12), 0.0);
+            let reach = ring_radius(unit);
+            let place =
+                Affine3A::from_scale_rotation_translation(Vec3::new(reach, 1.0, reach), slope, foot + Vec3::Y * 0.12);
+            out.push(Model::Ring as u32, ModelInstance::new(place, look.team));
         }
     }
 }
 
-/// The parts of one unit standing at `foot` on ground that leans by `slope`.
-pub(crate) fn draw_unit(
-    kind: UnitKind,
-    foot: Vec3,
-    slope: Quat,
-    pose: &Pose,
-    add: &mut impl FnMut(Model, Affine3A, f32),
-) {
+/// Radius of the ring under a selected unit.
+fn ring_radius(unit: &UnitView) -> f32 {
+    // A tank is longer than the round space it takes up.
+    unit.size * if unit.kind == UnitKind::Tank { 0.86 } else { 0.66 }
+}
+
+/// What sets one copy of a unit apart from another.
+#[derive(Clone, Copy)]
+pub(crate) struct Look {
+    pub team: [f32; 3],
+    /// A colour laid over it, and how strongly.
+    pub tint: [f32; 4],
+    pub seed: f32,
+    /// Moves all of it once it is posed.
+    pub moved: Affine3A,
+}
+
+impl Look {
+    pub fn of(unit: &UnitView) -> Look {
+        let (team, seed) = (owner_color(unit.owner), seed(unit.entity));
+        Look { team, tint: [0.0; 4], seed, moved: Affine3A::IDENTITY }
+    }
+}
+
+/// Where a tank's bones are when it stands at `foot`, and so its named spots too.
+pub(crate) fn tank_bones(foot: Vec3, slope: Quat, pose: &Pose) -> Vec<Affine3A> {
+    let turn = Quat::from_rotation_y;
+    // The hull rocks back a little as the gun fires.
+    let kick = Quat::from_axis_angle(turn(pose.aim) * Vec3::NEG_X, pose.recoil * 0.035);
+    let hull = Affine3A::from_rotation_translation(slope * kick * turn(pose.heading), foot);
+    let turret = Affine3A::from_quat(turn(pose.aim - pose.heading));
+    let gun = Affine3A::from_translation(Vec3::NEG_Z * pose.recoil * GUN_SLIDE);
+    Figure::Foreman.skeleton().pose(hull, pose.travel, &[("turret", turret), ("gun", gun)])
+}
+
+/// One unit standing at `foot` on ground that leans by `slope`.
+pub(crate) fn draw_unit(kind: UnitKind, foot: Vec3, slope: Quat, pose: &Pose, look: &Look, out: &mut DrawList) {
     let turn = Quat::from_rotation_y;
     let place = |rotation: Quat, offset: Vec3| Affine3A::from_rotation_translation(rotation, offset);
+    let mut add = |model: Model, place: Affine3A, travel: f32| {
+        let copy = ModelInstance::new(look.moved * place, look.team);
+        let team = [look.team[0], look.team[1], look.team[2], travel];
+        out.push(model as u32, ModelInstance { team, tint: look.tint, seed: look.seed, ..copy });
+    };
     match kind {
         UnitKind::Tank => {
-            // The hull rocks back a little as the gun fires.
-            let kick = Quat::from_axis_angle(turn(pose.aim) * Vec3::NEG_X, pose.recoil * 0.035);
-            let hull = place(slope * kick * turn(pose.heading), foot);
-            add(Model::TankHull, hull, pose.travel);
-            let turret = hull * place(turn(pose.aim - pose.heading), TURRET_PIVOT);
-            add(Model::TankTurret, turret, 0.0);
-            let gun = GUN_PIVOT - Vec3::Z * pose.recoil * 0.32;
-            add(Model::TankGun, turret * place(Quat::IDENTITY, gun), 0.0);
+            let bones: Vec<_> = tank_bones(foot, slope, pose).into_iter().map(|b| look.moved * b).collect();
+            let copy = FigureCopy {
+                position: look.moved.transform_point3(foot),
+                team: look.team,
+                links: pose.travel / Figure::Foreman.skeleton().link(),
+                tint: look.tint,
+                seed: look.seed,
+            };
+            out.push_figure(Figure::Foreman as u32, copy, &bones);
         }
         UnitKind::Truck => {
             // Rolling over rough ground.
@@ -370,6 +402,7 @@ mod tests {
         World::new(&SimConfig {
             seed: 3,
             units_per_player: 5,
+            tanks_per_player: 0,
             terrain_cells: 32,
             cell_size: Fixed::from_int(2),
             bases: false,
@@ -560,19 +593,13 @@ mod tests {
 
     #[test]
     fn a_tanks_gun_follows_its_aim_and_slides_back_when_it_fires() {
-        let gun = |aim: f32, recoil: f32| {
-            let mut at = Vec3::ZERO;
+        let muzzle = |aim: f32, recoil: f32| {
             let pose = Pose { aim, recoil, ..Pose::default() };
-            draw_unit(UnitKind::Tank, Vec3::ZERO, Quat::IDENTITY, &pose, &mut |m, place, _| {
-                if m == Model::TankGun {
-                    at = place.translation.into();
-                }
-            });
-            at
+            Figure::Foreman.skeleton().spot("muzzle", &tank_bones(Vec3::ZERO, Quat::IDENTITY, &pose))
         };
-        let (ahead, right) = (gun(0.0, 0.0), gun(FRAC_PI_2, 0.0));
-        assert!(ahead.z > 0.5 && ahead.x.abs() < 1e-5, "{ahead}");
-        assert!(right.x > 0.5, "{right}");
-        assert!(gun(0.0, 1.0).z < ahead.z - 0.2);
+        let (ahead, right) = (muzzle(0.0, 0.0), muzzle(FRAC_PI_2, 0.0));
+        assert!(ahead.z > 2.0 && ahead.x.abs() < 1e-3, "{ahead}");
+        assert!(right.x > 2.0 && right.z.abs() < 0.5, "{right}");
+        assert!(muzzle(0.0, 1.0).z < ahead.z - 0.2);
     }
 }

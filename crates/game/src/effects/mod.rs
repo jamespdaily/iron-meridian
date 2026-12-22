@@ -4,13 +4,13 @@
 
 mod particles;
 
-use crate::models::{self, SOLDIER_MUZZLE, TANK_EXHAUSTS, TANK_MUZZLE, TRUCK_EXHAUST};
+use crate::models::{self, Figure, SOLDIER_MUZZLE, TRUCK_EXHAUST};
 use crate::pose::{Pose, Poses};
-use crate::scene::{self, Standing, TerrainView, building_floor};
+use crate::scene::{self, Look, Standing, TerrainView, building_floor};
 use glam::{Affine3A, Quat, Vec2, Vec3};
 use im_audio::{Cue, Hum, Sound, Source};
 use im_ecs::Entity;
-use im_render::{DrawList, Mark, ModelInstance};
+use im_render::{DrawList, Mark};
 use im_sim::{BuildingKind, BuildingView, Snapshot, UnitKind, UnitView};
 use particles::Particles;
 
@@ -98,10 +98,14 @@ impl Effects {
             // Whoever fired may have died the same tick.
             let Some(by) = find(&cur.units, shot.by) else { continue };
             let pose = poses.at(shot.by, 1.0);
-            let place = footing(terrain, by, pose.aim);
             let target = Vec3::from(shot.to);
             let shell = by.kind == UnitKind::Tank;
-            let muzzle = place.transform_point3(if shell { TANK_MUZZLE } else { SOLDIER_MUZZLE });
+            let muzzle = if shell {
+                let (foot, slope) = scene::footing(terrain, flat(by.position), by.size);
+                Figure::Foreman.skeleton().spot("muzzle", &scene::tank_bones(foot, slope, &pose))
+            } else {
+                footing(terrain, by, pose.aim).transform_point3(SOLDIER_MUZZLE)
+            };
             let scatter = Vec3::new(self.air.roll() - 0.5, self.air.roll() * 0.4, self.air.roll() - 0.5);
             let hit = target + scatter * if shell { 1.0 } else { 1.4 };
             let ahead = (hit - muzzle).normalize_or(Vec3::Z);
@@ -193,12 +197,17 @@ impl Effects {
 
     /// Exhaust, dust, tracks, and smoke if it is badly hurt.
     fn unit(&mut self, unit: &UnitView, before: &Pose, now: &Pose, tick: u64, terrain: &TerrainView) {
-        let (exhausts, track): (&[Vec3], _) = match unit.kind {
-            UnitKind::Rifleman => return,
-            UnitKind::Tank => (&TANK_EXHAUSTS, (0.78, 0.24, 0.55)),
-            UnitKind::Truck => (&TRUCK_EXHAUST, (0.66, 0.13, 0.32)),
-        };
         let place = footing(terrain, unit, now.heading);
+        let (exhausts, track) = match unit.kind {
+            UnitKind::Rifleman => return,
+            UnitKind::Tank => {
+                let (foot, slope) = scene::footing(terrain, flat(unit.position), unit.size);
+                let bones = scene::tank_bones(foot, slope, now);
+                let pipes = ["exhaust.l", "exhaust.r"].map(|p| Figure::Foreman.skeleton().spot(p, &bones));
+                (pipes.to_vec(), (0.94, 0.20, 0.55))
+            }
+            UnitKind::Truck => (TRUCK_EXHAUST.map(|p| place.transform_point3(p)).to_vec(), (0.66, 0.13, 0.32)),
+        };
         let gone = now.travel - before.travel;
         let working = gone > 0.0;
         let engine = if unit.kind == UnitKind::Tank { Hum::Tank } else { Hum::Truck };
@@ -206,9 +215,9 @@ impl Effects {
         if working && unit.kind == UnitKind::Tank {
             self.hum(Hum::Tracks, place.translation.into(), 1.0);
         }
-        for &pipe in exhausts {
+        for pipe in exhausts {
             if self.air.roll() < if working { 0.4 } else { 0.07 } {
-                self.air.exhaust(place.transform_point3(pipe), working);
+                self.air.exhaust(pipe, working);
             }
         }
         if working {
@@ -322,11 +331,8 @@ impl Effects {
                 * Affine3A::from_quat(over)
                 * Affine3A::from_translation(-foot);
             let tint = if man { [0.0; 4] } else { CHARRED };
-            scene::draw_unit(w.unit.kind, foot, slope, &w.pose, &mut |model, place, travel| {
-                let mut copy = ModelInstance::new(fall * place, scene::owner_color(w.unit.owner));
-                copy.team[3] = travel;
-                out.push(model as u32, ModelInstance { tint, seed: scene::seed(w.unit.entity), ..copy });
-            });
+            let look = Look { tint, moved: fall, ..Look::of(&w.unit) };
+            scene::draw_unit(w.unit.kind, foot, slope, &w.pose, &look, out);
         }
         for r in &self.ruins {
             let b = &r.building;
@@ -431,7 +437,9 @@ mod tests {
             s.step(snapshot(tick, &[]));
         }
         let out = s.draw();
-        assert_eq!(out.len(), 3, "hull, turret and gun");
+        let wreck: Vec<_> = out.figures(Figure::Foreman as u32).collect();
+        assert_eq!((out.len(), wreck.len()), (1, 1));
+        assert_eq!(wreck[0].tint, CHARRED);
         assert!(out.particles.iter().any(|p| p.heat > 0.0) && !out.lights.is_empty());
         assert!(out.marks.iter().any(|m| m.track == 0.0));
         for tick in 20..20 + (WRECK_LIFE * 20.0) as u64 {
