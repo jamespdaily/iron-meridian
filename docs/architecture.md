@@ -28,9 +28,9 @@
 | Window and input | `winit` | The standard; cross-platform |
 | Graphics API | `ash` (raw Vulkan 1.3) | Access to ray tracing, mesh shaders, bindless resources and DLSS; wgpu hides these |
 | GPU memory | `gpu-allocator` | Solved problem |
-| Shaders | Slang compiled to SPIR-V (alternative: HLSL via DXC) | Modern language; good tooling for ray tracing and mesh shaders |
+| Shaders | WGSL compiled to SPIR-V by `naga` in `build.rs` (Phase 1) | Pure Rust, so building needs no shader SDK. Slang is revisited when mesh shaders and ray tracing arrive, which naga does not support |
 | Math (rendering) | `glam` | Fast SIMD maths for rendering |
-| Math (simulation) | Our own fixed-point types (`fixed` crate as a base) | Determinism (section 4) |
+| Math (simulation) | Our own 48.16 fixed-point type in `im-core` | Determinism (section 4) |
 | Audio | `kira` | Game-focused audio; tweens, mixing |
 | Text | `cosmic-text` with our own MSDF atlas | Shaping plus crisp text at any scale |
 | UI layout | `taffy` | Flexbox and grid layout without writing a layout engine |
@@ -74,18 +74,18 @@ How the classic RTS games scale to thousands of units over a network: **send onl
 - **Every input becomes a `Command`** (move, attack, build, use ability…), timestamped for a future tick. Player input, AI and network all produce the same commands, so the AI can't cheat by accident.
 - **Every peer runs the identical simulation** on the same command list, so every peer reaches the same state.
 - **Determinism rules:**
-  - Fixed-point maths only in `sim` (for example 32.32 or 48.16 for positions; to be decided in Phase 1). No `f32` or `f64`.
-  - One seeded RNG owned by the simulation.
+  - Fixed-point maths only in `sim`: 48.16 in an `i64`, with `i128` intermediates; overflow panics. No `f32` or `f64`.
+  - One seeded RNG (PCG32) owned by the simulation.
   - No iterating over `HashMap` (use sorted or indexed containers). No reading the system time. No threads whose results can arrive in different orders.
   - Entity IDs are allocated deterministically.
-- **Desync detection:** each tick hashes the simulation state, and peers compare hashes. CI runs lockstep "two peers in one process" tests.
+- **Desync detection:** each tick hashes the simulation state (FNV-1a), and peers compare hashes. CI runs the same script twice and checks every tick's hash, and pins a golden hash that Linux and Windows must both produce.
 - **Replays come for free:** a replay is the starting seed plus the command list.
 - **Multiplayer (Phase 5):** peer-to-peer or relay-server lockstep with input delay of about 100 ms (2 ticks), hidden by immediate local feedback (sounds, order lines).
 - **Commander possession and lockstep:** direct control is also sent as commands (stick input sampled each tick). Input delay is more noticeable in direct control. This is a known risk for Phase 5; options include client-side prediction for the possessed unit only.
 
 ## 5. ECS
 
-- **Archetype-based storage**: entities with the same set of components share tightly packed arrays.
+- **Storage:** Phase 1 uses one sparse set per component type (dense arrays, deterministic order). Archetype storage, where entities with the same set of components share tightly packed arrays, replaces it if profiling shows multi-component queries need it.
 - **Systems run in a fixed, explicit order** inside the simulation tick. Running in parallel is allowed only where the results are provably independent of order.
 - **Components are plain data**; all game rules live in systems.
 - The render, UI and audio side reads a **snapshot** of the simulation each tick (positions, states, events). It never writes back. All changes go through commands.
@@ -101,7 +101,7 @@ How the classic RTS games scale to thousands of units over a network: **send onl
 
 Vulkan 1.3 with dynamic rendering, synchronization2, descriptor indexing (bindless) and buffer device addresses.
 
-**Frame structure (render graph):** each frame is declared as a graph of passes. The graph places barriers automatically, reuses memory between passes and handles async compute.
+**Frame structure (render graph):** each frame is declared as a graph of passes and the images each one uses. The graph works out every layout transition and barrier; its planning is pure, so the barrier rules are unit-tested without a GPU. Phase 1 has two passes, the scene and the UI. Reusing memory between passes and async compute are added when there are passes that need them.
 
 **Passes (high tier):**
 1. **GPU culling:** frustum and occlusion culling on the GPU. Draws are issued indirectly, and meshlets go to mesh shaders.
@@ -145,8 +145,8 @@ Our own **retained-mode** UI (`crates/ui`):
 
 ## 10. Tools
 
-Built with `egui` into the game executable behind a dev flag:
-- entity inspector and simulation debugger (pause, step one tick, view flow fields)
+Built with `egui` into the game executable. Phase 1 has the debug panel (F1): a frame-time graph, simulation pause, single step and speed, the state hash, camera and GPU details. To come:
+- entity inspector and simulation debugger (view flow fields)
 - map editor (terrain sculpt and paint, place capture points and props)
 - particle and VFX editor
 - unit and weapon data editor (reads and writes RON)
@@ -169,12 +169,13 @@ Built with `egui` into the game executable behind a dev flag:
 5. A fixed 20 Hz simulation loop driving 1,000 moving cubes, interpolated for rendering.
 6. Tracy profiling and an `egui` debug panel.
 
+Phase 1 landed in two parts: first items 1–5 without the render graph, then the render graph, Tracy and the `egui` debug panel. Tracy is opt-in through the `profile` feature, so normal builds carry no profiling code. egui-ash-renderer pins egui 0.36, so egui and egui-winit stay on that version until it moves.
+
 **Done when:** you can fly over 3D terrain with 1,000 interpolated cubes at 144+ fps, with the simulation provably deterministic.
 
 ## 13. Open technical questions
 
-- Fixed-point format and precision (decided in Phase 1 by profiling).
 - Visibility buffer or thin G-buffer (decided by prototyping in Phase 1–2).
-- Shader language: Slang or HLSL (Slang preferred; confirm its tooling is mature enough in Phase 1).
+- Shader language once mesh shaders and ray tracing arrive: Slang or HLSL (Slang preferred).
 - Network topology for multiplayer: peer-to-peer or relay server (Phase 5).
 - Prediction for the possessed commander under lockstep (Phase 5).

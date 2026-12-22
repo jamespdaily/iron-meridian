@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (lint, all tests, GPU tests on lavapipe)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install software Vulkan (lavapipe) and the validation layer
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers vulkan-validationlayers
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Lint the Tracy profiling build
+        run: cargo clippy -p iron-meridian --features profile -- -D warnings
+      - name: Tests, including GPU tests with validation on
+        run: cargo test --workspace -- --include-ignored
+        env:
+          IM_VALIDATION: "1"
+      - name: Render a screenshot of the benchmark scene
+        run: cargo run --release -- --screenshot screenshots/ci.png --size 1280x720 --ticks 200 --debug-ui
+        env:
+          IM_VALIDATION: "1"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screenshot
+          path: screenshots/ci.png
+
+  windows:
+    name: Windows (build, tests, cross-platform determinism)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --workspace --all-targets
+      # GPU tests are ignored here (no Vulkan device); the golden-hash test
+      # proves the simulation matches Linux bit for bit.
+      - run: cargo test --workspace
