@@ -114,7 +114,7 @@ fn golden_skirmish_hash_is_identical_on_every_platform() {
     assert_ne!(world.units().len(), start);
     assert_eq!(world.state_hash(), GOLDEN_SKIRMISH_HASH, "got {:#018x}", world.state_hash());
 }
-const GOLDEN_SKIRMISH_HASH: u64 = 0x4a0c_05ce_3947_e4dc;
+const GOLDEN_SKIRMISH_HASH: u64 = 0xa169_2fbf_815d_d44b;
 
 #[test]
 fn armies_start_on_opposite_halves_and_stand_still() {

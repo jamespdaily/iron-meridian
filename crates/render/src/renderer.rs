@@ -1,6 +1,6 @@
 use crate::context::Context;
 use crate::graph::{FrameGraph, ImageId, Plan, Start, Usage};
-use crate::mesh::{self, MeshData};
+use crate::mesh::{DrawList, MeshData, ModelInstance, ModelMesh};
 use crate::pipeline::{PUSH_STAGES, Pipelines, Solid};
 use crate::resources::{Buffer, Image, ImageInfo, one_time_submit};
 use crate::shadow::{self, ATLAS_SIZE, CASCADE_SIZE, CASCADES};
@@ -58,16 +58,6 @@ pub struct UiFrame<'a> {
     pub pixels_per_point: f32,
 }
 
-/// One placeholder unit. Matches the unit shader's instance inputs.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
-pub struct UnitInstance {
-    pub centre: [f32; 3],
-    pub size: f32,
-    /// Linear RGB, alpha unused.
-    pub color: [f32; 4],
-}
-
 /// What every pass knows about the frame. Matches `Frame` in shaders/lib/frame.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -104,6 +94,29 @@ struct GpuMesh {
     vertices: Buffer,
     indices: Buffer,
     index_count: u32,
+}
+
+/// Every model in one pair of buffers.
+struct GpuModels {
+    vertices: Buffer,
+    indices: Buffer,
+    /// Where each model's triangles are.
+    ranges: Vec<ModelRange>,
+}
+
+#[derive(Clone, Copy)]
+struct ModelRange {
+    first_index: u32,
+    index_count: u32,
+    first_vertex: i32,
+}
+
+/// One draw: `count` copies of a model, starting at `first` in the instance buffer.
+#[derive(Clone, Copy)]
+struct Batch {
+    model: usize,
+    first: u32,
+    count: u32,
 }
 
 struct Frame {
@@ -169,14 +182,17 @@ pub struct Renderer {
     shadow_sampler: vk::Sampler,
     gpu_times: Vec<PassTime>,
     terrain: Option<GpuMesh>,
-    cube: Option<GpuMesh>,
+    models: Option<GpuModels>,
+    /// This frame's draws; empty models are left out.
+    batches: Vec<Batch>,
     frames: Vec<Frame>,
     frame_index: usize,
     ctx: Context,
 }
 
 impl Renderer {
-    pub fn new(target: Target, terrain: &MeshData) -> Result<Renderer> {
+    /// [`DrawList`]s refer to `models` by their place in the slice.
+    pub fn new(target: Target, terrain: &MeshData, models: &[ModelMesh]) -> Result<Renderer> {
         let window = match &target {
             Target::Window { display, window, .. } => Some((*display, *window)),
             Target::Offscreen { .. } => None,
@@ -243,7 +259,7 @@ impl Renderer {
             unsafe { (device.create_sampler(&sampler, None)?, device.create_sampler(&comparison, None)?) };
         let descriptors = descriptor_pool(device)?;
         let terrain_mesh = upload_mesh(&ctx, allocator_ref, "terrain", terrain)?;
-        let cube = upload_mesh(&ctx, allocator_ref, "cube", &mesh::cube())?;
+        let models = upload_models(&ctx, allocator_ref, models)?;
 
         let mut frames = Vec::with_capacity(FRAMES_IN_FLIGHT);
         for i in 0..FRAMES_IN_FLIGHT {
@@ -322,7 +338,8 @@ impl Renderer {
             shadow_sampler,
             gpu_times: Vec::new(),
             terrain: Some(terrain_mesh),
-            cube: Some(cube),
+            models: Some(models),
+            batches: Vec::new(),
             frames,
             frame_index: 0,
             ctx,
@@ -403,7 +420,7 @@ impl Renderer {
 
     /// Draws one frame. In a window it returns once the frame is queued for
     /// presentation; offscreen, once the GPU has finished it.
-    pub fn render(&mut self, view: &SceneView, units: &[UnitInstance], ui: Option<UiFrame>) -> Result<()> {
+    pub fn render(&mut self, view: &SceneView, scene: &DrawList, ui: Option<UiFrame>) -> Result<()> {
         profiling::scope!("render");
         if self.rebuild_swapchain_if_stale()? {
             return Ok(());
@@ -468,12 +485,18 @@ impl Renderer {
         // SAFETY: the frame's previous submission has completed (fence above).
         unsafe { device.reset_fences(&[fence])? };
 
-        self.ensure_instance_capacity(frame_index, units.len())?;
-        self.frames[frame_index].instances.write(units);
+        self.ensure_instance_capacity(frame_index, scene.len())?;
+        self.batches.clear();
+        let mut first = 0;
+        for (model, copies) in scene.by_model().iter().enumerate().filter(|(_, c)| !c.is_empty()) {
+            self.frames[frame_index].instances.write_at(first, copies);
+            self.batches.push(Batch { model, first: first as u32, count: copies.len() as u32 });
+            first += copies.len();
+        }
 
         self.frames[frame_index].uniforms.write(&[FrameUniforms::new(view, extent)]);
         let output = OutputImage { image, view: view_handle, extent, present: image_index.is_some() };
-        self.record(frame_index, &output, units.len() as u32, ui.as_ref())?;
+        self.record(frame_index, &output, ui.as_ref())?;
         if let Some(ui) = &mut ui {
             self.frames[frame_index].textures_to_free.extend(ui.textures_delta.free.drain());
         }
@@ -580,13 +603,7 @@ impl Renderer {
         (graph.plan(), passes)
     }
 
-    fn record(
-        &mut self,
-        frame_index: usize,
-        output: &OutputImage,
-        unit_count: u32,
-        ui: Option<&UiFrame>,
-    ) -> Result<()> {
+    fn record(&mut self, frame_index: usize, output: &OutputImage, ui: Option<&UiFrame>) -> Result<()> {
         profiling::scope!("record");
         let device = self.ctx.device.clone();
         let device = &device;
@@ -613,7 +630,7 @@ impl Renderer {
                     // SAFETY: matches the begin above.
                     unsafe { device.cmd_end_rendering(cmd) };
                 }
-                _ => self.record_pass(&self.frames[frame_index], pass, output, unit_count),
+                _ => self.record_pass(&self.frames[frame_index], pass, output),
             }
             self.frames[frame_index].timer.end(device, cmd);
         }
@@ -623,7 +640,7 @@ impl Renderer {
         Ok(())
     }
 
-    fn record_pass(&self, frame: &Frame, pass: Pass, output: &OutputImage, unit_count: u32) {
+    fn record_pass(&self, frame: &Frame, pass: Pass, output: &OutputImage) {
         use vk::AttachmentLoadOp as Load;
         let device = &self.ctx.device;
         let cmd = frame.cmd;
@@ -653,7 +670,7 @@ impl Renderer {
                         let size = vk::Extent2D { width: CASCADE_SIZE, height: CASCADE_SIZE };
                         set_area(device, cmd, vk::Rect2D { offset: tile, extent: size });
                         self.push(cmd, pipelines.scene.layout, [cascade, 0, 0, 0]);
-                        self.draw_solids(cmd, frame, unit_count, |s| s.shadow);
+                        self.draw_solids(cmd, frame, |s| s.shadow);
                     }
                     device.cmd_end_rendering(cmd);
                 }
@@ -666,7 +683,7 @@ impl Renderer {
                         .resolve_image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL);
                     begin_rendering(device, cmd, output.extent, &[], Some(&depth));
                     self.bind(cmd, pipelines.scene.layout, sets.scene);
-                    self.draw_solids(cmd, frame, unit_count, |s| s.depth);
+                    self.draw_solids(cmd, frame, |s| s.depth);
                     device.cmd_end_rendering(cmd);
                 }
                 Pass::Scene => {
@@ -681,7 +698,7 @@ impl Renderer {
                         .store_op(vk::AttachmentStoreOp::DONT_CARE);
                     begin_rendering(device, cmd, output.extent, &[color], Some(&depth));
                     self.bind(cmd, pipelines.scene.layout, sets.scene);
-                    self.draw_solids(cmd, frame, unit_count, |s| s.color);
+                    self.draw_solids(cmd, frame, |s| s.color);
                     device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipelines.sky);
                     device.cmd_draw(cmd, 3, 1, 0, 0);
                     device.cmd_end_rendering(cmd);
@@ -716,28 +733,23 @@ impl Renderer {
         }
     }
 
-    /// Draws the terrain and the units with whichever pipeline `which` picks.
-    fn draw_solids(
-        &self,
-        cmd: vk::CommandBuffer,
-        frame: &Frame,
-        unit_count: u32,
-        which: impl Fn(&Solid) -> vk::Pipeline,
-    ) {
+    /// Draws the terrain and the models with whichever pipeline `which` picks.
+    fn draw_solids(&self, cmd: vk::CommandBuffer, frame: &Frame, which: impl Fn(&Solid) -> vk::Pipeline) {
         let device = &self.ctx.device;
         let terrain = self.terrain.as_ref().expect("terrain exists");
-        let cube = self.cube.as_ref().expect("cube exists");
+        let models = self.models.as_ref().expect("models exist");
         // SAFETY: called inside a pass with matching attachments, with live buffers.
         unsafe {
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, which(&self.pipelines.terrain));
             device.cmd_bind_vertex_buffers(cmd, 0, &[terrain.vertices.handle], &[0]);
             device.cmd_bind_index_buffer(cmd, terrain.indices.handle, 0, vk::IndexType::UINT32);
             device.cmd_draw_indexed(cmd, terrain.index_count, 1, 0, 0, 0);
-            if unit_count > 0 {
-                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, which(&self.pipelines.units));
-                device.cmd_bind_vertex_buffers(cmd, 0, &[cube.vertices.handle, frame.instances.handle], &[0, 0]);
-                device.cmd_bind_index_buffer(cmd, cube.indices.handle, 0, vk::IndexType::UINT32);
-                device.cmd_draw_indexed(cmd, cube.index_count, unit_count, 0, 0, 0);
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, which(&self.pipelines.models));
+            device.cmd_bind_vertex_buffers(cmd, 0, &[models.vertices.handle, frame.instances.handle], &[0, 0]);
+            device.cmd_bind_index_buffer(cmd, models.indices.handle, 0, vk::IndexType::UINT32);
+            for b in &self.batches {
+                let r = models.ranges[b.model];
+                device.cmd_draw_indexed(cmd, r.index_count, b.count, r.first_index, r.first_vertex, b.first);
             }
         }
     }
@@ -841,7 +853,7 @@ impl Renderer {
     }
 
     fn ensure_instance_capacity(&mut self, frame_index: usize, count: usize) -> Result<()> {
-        let needed = (count * size_of::<UnitInstance>()) as u64;
+        let needed = (count * size_of::<ModelInstance>()) as u64;
         if self.frames[frame_index].instances.size >= needed {
             return Ok(());
         }
@@ -882,9 +894,13 @@ impl Drop for Renderer {
                 frame.instances.destroy(device, allocator);
                 frame.uniforms.destroy(device, allocator);
             }
-            for mesh in [self.terrain.take(), self.cube.take()].into_iter().flatten() {
+            if let Some(mesh) = self.terrain.take() {
                 mesh.vertices.destroy(device, allocator);
                 mesh.indices.destroy(device, allocator);
+            }
+            if let Some(models) = self.models.take() {
+                models.vertices.destroy(device, allocator);
+                models.indices.destroy(device, allocator);
             }
             self.pipelines.destroy(device);
             device.destroy_descriptor_pool(self.descriptors, None);
@@ -1029,52 +1045,74 @@ fn instance_buffer(device: &ash::Device, allocator: &mut Allocator, frame: usize
     Buffer::new(
         device,
         allocator,
-        &format!("unit instances (frame {frame})"),
-        (capacity * size_of::<UnitInstance>()) as u64,
+        &format!("model instances (frame {frame})"),
+        (capacity * size_of::<ModelInstance>()) as u64,
         vk::BufferUsageFlags::VERTEX_BUFFER,
         MemoryLocation::CpuToGpu,
     )
 }
 
-/// Copies a mesh into device-local memory through a staging buffer.
 fn upload_mesh(ctx: &Context, allocator: &mut Allocator, name: &str, mesh: &MeshData) -> Result<GpuMesh> {
-    let device = &ctx.device;
-    let upload = |allocator: &mut Allocator, bytes: &[u8], usage: vk::BufferUsageFlags| -> Result<Buffer> {
-        let size = bytes.len() as u64;
-        let mut staging = Buffer::new(
-            device,
-            allocator,
-            &format!("{name} staging"),
-            size,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            MemoryLocation::CpuToGpu,
-        )?;
-        staging.write(bytes);
-        let target = Buffer::new(
-            device,
-            allocator,
-            name,
-            size,
-            usage | vk::BufferUsageFlags::TRANSFER_DST,
-            MemoryLocation::GpuOnly,
-        )?;
-        one_time_submit(device, ctx.queue, ctx.queue_family, |cmd| {
-            // SAFETY: both buffers are live and at least `size` bytes.
-            unsafe {
-                device.cmd_copy_buffer(
-                    cmd,
-                    staging.handle,
-                    target.handle,
-                    &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size }],
-                )
-            };
-        })?;
-        staging.destroy(device, allocator);
-        Ok(target)
-    };
-    let vertices = upload(allocator, bytemuck::cast_slice(&mesh.vertices), vk::BufferUsageFlags::VERTEX_BUFFER)?;
-    let indices = upload(allocator, bytemuck::cast_slice(&mesh.indices), vk::BufferUsageFlags::INDEX_BUFFER)?;
+    let vertices = upload(ctx, allocator, name, &mesh.vertices, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+    let indices = upload(ctx, allocator, name, &mesh.indices, vk::BufferUsageFlags::INDEX_BUFFER)?;
     Ok(GpuMesh { vertices, indices, index_count: mesh.indices.len() as u32 })
+}
+
+fn upload_models(ctx: &Context, allocator: &mut Allocator, models: &[ModelMesh]) -> Result<GpuModels> {
+    let (mut vertices, mut indices, mut ranges) = (Vec::new(), Vec::new(), Vec::new());
+    for m in models {
+        ranges.push(ModelRange {
+            first_index: indices.len() as u32,
+            index_count: m.indices.len() as u32,
+            first_vertex: vertices.len() as i32,
+        });
+        vertices.extend_from_slice(&m.vertices);
+        indices.extend_from_slice(&m.indices);
+    }
+    Ok(GpuModels {
+        vertices: upload(ctx, allocator, "models", &vertices, vk::BufferUsageFlags::VERTEX_BUFFER)?,
+        indices: upload(ctx, allocator, "models", &indices, vk::BufferUsageFlags::INDEX_BUFFER)?,
+        ranges,
+    })
+}
+
+/// Copies `data` into device-local memory through a staging buffer.
+fn upload<T: Pod>(
+    ctx: &Context,
+    allocator: &mut Allocator,
+    name: &str,
+    data: &[T],
+    usage: vk::BufferUsageFlags,
+) -> Result<Buffer> {
+    let device = &ctx.device;
+    let size = std::mem::size_of_val(data) as u64;
+    let target = Buffer::new(
+        device,
+        allocator,
+        name,
+        size,
+        usage | vk::BufferUsageFlags::TRANSFER_DST,
+        MemoryLocation::GpuOnly,
+    )?;
+    if size == 0 {
+        return Ok(target);
+    }
+    let mut staging = Buffer::new(
+        device,
+        allocator,
+        &format!("{name} staging"),
+        size,
+        vk::BufferUsageFlags::TRANSFER_SRC,
+        MemoryLocation::CpuToGpu,
+    )?;
+    staging.write(data);
+    one_time_submit(device, ctx.queue, ctx.queue_family, |cmd| {
+        let region = [vk::BufferCopy { src_offset: 0, dst_offset: 0, size }];
+        // SAFETY: both buffers are live and at least `size` bytes.
+        unsafe { device.cmd_copy_buffer(cmd, staging.handle, target.handle, &region) };
+    })?;
+    staging.destroy(device, allocator);
+    Ok(target)
 }
 
 fn is_srgb(format: vk::Format) -> bool {

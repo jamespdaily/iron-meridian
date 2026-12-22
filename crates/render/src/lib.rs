@@ -1,6 +1,6 @@
 //! The Vulkan renderer.
 //!
-//! Draws the terrain and instanced units, either to a window or to an
+//! Draws the terrain and instanced models, either to a window or to an
 //! offscreen image that can be read back (used by tests and for screenshots).
 //! It uses Vulkan 1.3 dynamic rendering and synchronization2, reverse-Z depth,
 //! and two frames in flight.
@@ -20,8 +20,8 @@ mod swapchain;
 mod targets;
 mod timing;
 
-pub use mesh::{MeshData, Vertex};
-pub use renderer::{Renderer, SceneView, Target, UiFrame, UnitInstance};
+pub use mesh::{DrawList, MeshData, ModelInstance, ModelMesh, ModelVertex, Vertex};
+pub use renderer::{Renderer, SceneView, Target, UiFrame};
 pub use timing::PassTime;
 
 /// The egui version the renderer draws, re-exported so the client uses the same one.

@@ -7,13 +7,15 @@ use im_ecs::Entity;
 use im_game::camera::RtsCamera;
 use im_game::clock::{SimClock, TICK};
 use im_game::debug_ui::{DebugAction, DebugInfo, DebugPanel, HISTORY};
-use im_game::scene::{TerrainView, building_hit, ghost, ground_arc, interpolate, push_structures};
+use im_game::models;
+use im_game::pose::Poses;
+use im_game::scene::{TerrainView, building_floor, building_hit, draw_ghost, draw_structures, draw_units, ground_arc};
 use im_game::selection::{self, Selection};
-use im_render::{Renderer, SceneView, Target, UiFrame, UnitInstance, egui};
+use im_render::{DrawList, Renderer, SceneView, Target, UiFrame, egui};
 use im_sim::ai::PushAi;
 use im_sim::{
     BuildingKind, BuildingView, CAPTURE_RADIUS, Command, CommandSchedule, INPUT_DELAY_TICKS, Order, PlayerId,
-    QUEUE_LIMIT, Refusal, Snapshot, UnitKind, World,
+    QUEUE_LIMIT, Refusal, ShotView, Snapshot, UnitKind, World,
 };
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -96,7 +98,11 @@ struct Game {
     camera: RtsCamera,
     prev: Snapshot,
     cur: Snapshot,
-    instances: Vec<UnitInstance>,
+    poses: Poses,
+    /// What this frame draws besides the terrain.
+    drawn: DrawList,
+    /// The middle of each unit as drawn this frame, in the order of `cur.units`.
+    centres: Vec<Vec3>,
     selection: Selection,
     ai: Option<PushAi>,
     /// The next left click sets an attack-move destination.
@@ -133,7 +139,9 @@ impl Game {
             terrain,
             prev: cur.clone(),
             cur,
-            instances: Vec::new(),
+            poses: Poses::default(),
+            drawn: DrawList::default(),
+            centres: Vec::new(),
             selection: Selection::default(),
             ai: options.ai.then(|| PushAi::new(AI_PLAYER)),
             attack_armed: false,
@@ -179,6 +187,7 @@ impl Game {
         self.world.step(&due);
         std::mem::swap(&mut self.prev, &mut self.cur);
         self.world.snapshot(&mut self.cur);
+        self.poses.advance(&self.prev, &self.cur, Vec2::splat(self.terrain.size() / 2.0));
         if !self.selection.is_empty() {
             let world = &self.world;
             self.selection.retain(|e| world.owner(e).is_some());
@@ -191,14 +200,14 @@ impl Game {
     }
 
     /// Units whose owner passes `whose`, where they were last drawn, in pixels
-    /// on a `size` screen. Instances follow the snapshot's unit order.
+    /// on a `size` screen.
     fn units_on_screen(&self, size: Vec2, whose: impl Fn(PlayerId) -> bool) -> Vec<(Entity, Vec2)> {
         self.cur
             .units
             .iter()
-            .zip(&self.instances)
+            .zip(&self.centres)
             .filter(|(u, _)| whose(u.owner))
-            .filter_map(|(u, i)| Some((u.entity, self.camera.project(Vec3::from(i.centre), size)?)))
+            .filter_map(|(u, i)| Some((u.entity, self.camera.project(*i, size)?)))
             .collect()
     }
 
@@ -215,7 +224,7 @@ impl Game {
     /// The building drawn under pixel `at` on a `size` screen.
     fn building_under(&self, at: Vec2, size: Vec2) -> Option<&BuildingView> {
         let (origin, dir) = self.ray_at(at, size);
-        building_hit(&self.cur, origin, dir)
+        building_hit(&self.terrain, &self.cur, origin, dir)
     }
 
     /// The ground point under pixel `at` on a `size` screen, in simulation numbers.
@@ -310,7 +319,7 @@ impl Game {
     }
 
     /// Capture rings, health bars over damaged units and buildings, tracers for this tick's shots, and the
-    /// end-of-match banner. Positions use the instances drawn this frame.
+    /// end-of-match banner. Units are where they were drawn this frame.
     fn draw_overlay(&self, ctx: &egui::Context, size: Vec2) {
         let ppp = ctx.pixels_per_point();
         let painter = ctx.layer_painter(egui::LayerId::background());
@@ -338,10 +347,15 @@ impl Game {
             .cur
             .units
             .iter()
-            .zip(&self.instances)
-            .map(|(u, i)| (u.health, Vec3::from(i.centre) + Vec3::Y * HEALTH_BAR_LIFT, HEALTH_BAR));
-        let buildings =
-            self.cur.buildings.iter().map(|b| (b.health, Vec3::from(b.centre) + Vec3::Y * b.size * 0.9, BUILDING_BAR));
+            .zip(&self.centres)
+            .map(|(u, i)| (u.health, *i + Vec3::Y * HEALTH_BAR_LIFT, HEALTH_BAR));
+        let buildings = self.cur.buildings.iter().map(|b| {
+            (
+                b.health,
+                building_floor(&self.terrain, b) + Vec3::Y * (models::building_height(b.kind) + 2.0),
+                BUILDING_BAR,
+            )
+        });
         for (health, above, bar) in units.chain(buildings) {
             if health >= 1.0 {
                 continue;
@@ -361,7 +375,7 @@ impl Game {
             painter.rect_filled(fill, 0.0, colour);
         }
         let tracer = egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 220, 150, 170));
-        for (from, to) in &self.cur.shots {
+        for ShotView { from, to, .. } in &self.cur.shots {
             if let (Some(a), Some(b)) =
                 (self.camera.project(Vec3::from(*from), size), self.camera.project(Vec3::from(*to), size))
             {
@@ -547,18 +561,20 @@ impl Game {
         profiling::scope!("interpolate");
         self.camera.focus_height = self.terrain.height_at(self.camera.focus);
         let selection = &self.selection;
-        interpolate(&self.prev, &self.cur, self.clock.alpha(), |e| selection.contains(e), &mut self.instances);
-        push_structures(&self.cur, |e| selection.contains(e), &mut self.instances);
+        let alpha = self.clock.alpha();
+        // Between ticks too, so machinery and clouds move smoothly.
+        let time = (self.world.tick() as f32 + alpha) * TICK.as_secs_f32();
+        let is_selected = |e| selection.contains(e);
+        self.drawn.clear();
+        let (drawn, centres) = (&mut self.drawn, &mut self.centres);
+        draw_units(&self.prev, &self.cur, alpha, &self.poses, &self.terrain, is_selected, drawn, centres);
+        draw_structures(&self.cur, &self.terrain, time, is_selected, drawn);
         self.site = self.pointer.and_then(|(at, size)| self.site_at(at, size));
         if let Some(site) = &self.site {
             let (x, z) = (site.centre.x.to_f32(), site.centre.y.to_f32());
-            let y = self.terrain.height_at(Vec2::new(x, z));
-            self.instances.push(ghost(
-                site.kind,
-                self.world.terrain().cell_size().to_f32(),
-                [x, y, z],
-                site.verdict.is_ok(),
-            ));
+            let allowed = site.verdict.is_ok();
+            let faces_east = im_sim::faces_east(LOCAL_PLAYER);
+            draw_ghost(&self.terrain, site.kind, Vec2::new(x, z), faces_east, allowed, &mut self.drawn);
         }
         SceneView {
             view_proj: self.camera.view_proj(aspect),
@@ -566,7 +582,7 @@ impl Game {
             sun_direction: SUN,
             fog_density: FOG_DENSITY,
             shadow_range: self.camera.shadow_range(),
-            time: self.world.tick() as f32 * TICK.as_secs_f32(),
+            time,
         }
     }
 
@@ -628,7 +644,6 @@ impl Game {
     }
 }
 
-/// Draws one frame, with the UI from `output` on top.
 /// The selection box, from pixel corners `a` and `b`.
 fn draw_drag_box(ctx: &egui::Context, a: Vec2, b: Vec2) {
     let ppp = ctx.pixels_per_point();
@@ -643,6 +658,7 @@ fn draw_drag_box(ctx: &egui::Context, a: Vec2, b: Vec2) {
     );
 }
 
+/// Draws one frame, with the UI from `output` on top.
 fn draw(
     renderer: &mut Renderer,
     game: &Game,
@@ -659,7 +675,7 @@ fn draw(
         textures_delta: &mut output.textures_delta,
         pixels_per_point: output.pixels_per_point,
     };
-    renderer.render(view, &game.instances, Some(ui))
+    renderer.render(view, &game.drawn, Some(ui))
 }
 
 /// Runs `options.ticks` ticks, renders one frame offscreen and writes it as a PNG.
@@ -673,6 +689,13 @@ pub fn screenshot(options: &Options, path: &Path) -> Result<()> {
         base_screenshot(&mut game, options.ticks);
     } else {
         battle_screenshot(&mut game, options.ticks);
+    }
+    if let Some(framing) = options.camera {
+        let camera = &mut game.camera;
+        camera.focus = framing.focus.into();
+        camera.distance = framing.distance;
+        camera.yaw = framing.yaw.to_radians();
+        camera.focus_height = game.terrain.height_at(camera.focus);
     }
     render_screenshot(&mut game, options, path)
 }
@@ -735,7 +758,7 @@ fn battle_screenshot(game: &mut Game, ticks: u64) {
 
 fn render_screenshot(game: &mut Game, options: &Options, path: &Path) -> Result<()> {
     let view = game.view(options.size.0 as f32 / options.size.1 as f32);
-    let mut renderer = Renderer::new(Target::Offscreen { size: options.size }, &game.terrain.mesh())?;
+    let mut renderer = Renderer::new(Target::Offscreen { size: options.size }, &game.terrain.mesh(), &models::all())?;
     log::info!("rendering on {}", renderer.gpu_name());
     let ctx = egui::Context::default();
     // No clock drives a screenshot, so skip egui's fade-in animations.
@@ -758,7 +781,16 @@ fn render_screenshot(game: &mut Game, options: &Options, path: &Path) -> Result<
     let pixels = renderer.read_pixels()?;
     let errors = renderer.validation_errors();
     write_png(path, options.size, &pixels)?;
-    log::info!("wrote {} after {} ticks", path.display(), game.world.tick());
+    let c = &game.camera;
+    log::info!(
+        "wrote {} after {} ticks, looking at {:.0},{:.0} from {:.0} m, turned {:.0} degrees",
+        path.display(),
+        game.world.tick(),
+        c.focus.x,
+        c.focus.y,
+        c.distance,
+        c.yaw.to_degrees()
+    );
     anyhow::ensure!(errors == 0, "{errors} Vulkan validation errors (see the log)");
     Ok(())
 }
@@ -830,6 +862,7 @@ impl App {
                 vsync: self.options.vsync,
             },
             &self.game.terrain.mesh(),
+            &models::all(),
         )?;
         log::info!("rendering on {}", renderer.gpu_name());
         let ctx = egui::Context::default();
@@ -915,7 +948,7 @@ impl App {
                 1e3 / game.fps,
                 game.world.tick(),
                 game.tick_ms,
-                game.instances.len(),
+                game.cur.units.len(),
                 r.renderer.gpu_name(),
             );
             log::debug!("{status}");

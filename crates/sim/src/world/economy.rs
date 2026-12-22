@@ -31,7 +31,7 @@ pub struct UnitStats {
     pub cooldown: u16,
     /// Top speed, metres per second.
     pub speed: Fixed,
-    /// Edge length of the placeholder cube, metres.
+    /// How wide it is, metres: how close others can stand and how big it is to click.
     pub size: Fixed,
     /// Fuel to queue one.
     pub cost: i32,
@@ -81,7 +81,7 @@ impl UnitKind {
                 range: Fixed::ZERO,
                 cooldown: 0,
                 speed: Fixed::from_int(6),
-                size: Fixed::from_ratio(9, 5),
+                size: Fixed::from_ratio(14, 5),
                 cost: 75,
                 command: 0,
                 build_ticks: 8 * 20,
@@ -179,6 +179,11 @@ impl BuildingKind {
             BuildingKind::Factory => "Factory",
         }
     }
+}
+
+/// Which way a player's doors face: at the enemy, who starts across the map.
+pub fn faces_east(player: PlayerId) -> bool {
+    player == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -332,7 +337,7 @@ impl World {
         centre: FVec2,
         built: u32,
     ) -> Entity {
-        let facing = if player == 0 { Fixed::ONE } else { -Fixed::ONE };
+        let facing = if faces_east(player) { Fixed::ONE } else { -Fixed::ONE };
         let reach = self.nav_cell_size() * Fixed::from_ratio(kind.footprint() as i32, 2) + Fixed::from_int(2);
         let dock = self.walkable_spot(self.clamp_to_map(centre + FVec2::new(facing * reach, Fixed::ZERO)));
         let rally = self.walkable_spot(self.clamp_to_map(dock + FVec2::new(facing * RALLY_DISTANCE, Fixed::ZERO)));

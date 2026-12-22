@@ -5,6 +5,7 @@ mod economy;
 mod territory;
 
 pub use construction::{BUILD_RADIUS, FIELD_REBUILDS_PER_TICK, Refusal};
+pub use economy::faces_east;
 pub use economy::{
     Building, BuildingKind, CARGO, DEPOSIT_CRUDE, Deposit, Harvester, Job, LOAD_TICKS, QUEUE_LIMIT, REACH, START_FUEL,
     START_TRUCKS, UnitKind, UnitStats,
@@ -97,6 +98,7 @@ pub enum Stance {
 /// A shot fired this tick, for drawing. Hits land the tick they are fired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shot {
+    pub by: Entity,
     pub from: FVec2,
     pub to: FVec2,
 }
@@ -116,10 +118,10 @@ const SEARCH_CELL: Fixed = Fixed::from_int(8);
 const EDGE_MARGIN: Fixed = Fixed::from_int(4);
 /// Gap between units in a starting army.
 const SPAWN_SPACING: Fixed = Fixed::from_ratio(5, 2);
-/// Gap between units in a move formation.
+/// Gap between units in a move formation of units no bigger than a rifleman.
 const FORMATION_SPACING: Fixed = Fixed::from_int(2);
-/// Units closer than this push each other apart.
-const SEPARATION: Fixed = Fixed::from_ratio(7, 5);
+/// Units push each other apart until this much clear ground is left between them.
+const SEPARATION_GAP: Fixed = Fixed::from_ratio(1, 5);
 /// Fraction of an overlap each unit of a pair moves away per tick. Below one
 /// half, so crowds settle over a few ticks instead of jittering.
 const SEPARATION_PUSH: Fixed = Fixed::from_ratio(1, 4);
@@ -489,8 +491,9 @@ impl World {
         let id = self.next_field;
         self.next_field += 1;
         let pace = units.iter().filter_map(|e| self.movers.get(*e)).map(|m| m.speed).min().unwrap_or(MIN_SPEED);
+        let spacing = formation_spacing(units.iter().filter_map(|e| self.kinds.get(*e)).copied());
         for (slot, e) in units.iter().enumerate() {
-            let offset = grid_offset(slot, units.len(), FORMATION_SPACING);
+            let offset = grid_offset(slot, units.len(), spacing);
             let spot = self.formation_spot(target, offset);
             let Some(&here) = self.positions.get(*e) else { continue };
             let direct = self.nav.line_clear(here, spot);
@@ -650,7 +653,7 @@ impl World {
                 Some((t, tp)) if (tp - pos).length_squared() <= range * range => {
                     if s.cooldown == 0 {
                         s.cooldown = stats.cooldown;
-                        shots.push(Shot { from: pos, to: tp });
+                        shots.push(Shot { by: e, from: pos, to: tp });
                         hits.push((t, if buildings.contains(t) { stats.siege } else { stats.damage }));
                     }
                     Stance::Firing
@@ -773,35 +776,39 @@ impl World {
         }
     }
 
-    /// Pushes apart units standing closer than `SEPARATION`, so crowds spread
-    /// out instead of stacking. Every pair is visited once, in index order.
+    /// Pushes apart units closer than their sizes allow, so crowds spread out
+    /// instead of stacking and vehicles don't drive through each other. Every
+    /// pair is visited once, in index order.
     /// Returns whether any unit moved.
     fn separate(&mut self) -> bool {
         self.gather_units();
         let bounds = self.bounds();
-        let World { positions, nav, scratch, .. } = self;
+        let World { positions, kinds, nav, scratch, .. } = self;
         let Scratch { units, points, pushes, crowd, .. } = scratch;
+        let sizes: Vec<Fixed> =
+            units.iter().map(|e| kinds.get(*e).copied().unwrap_or(UnitKind::Rifleman).stats().size).collect();
+        let largest = sizes.iter().copied().max().unwrap_or(Fixed::ZERO);
         crowd.rebuild(points);
         pushes.clear();
         pushes.resize(points.len(), FVec2::ZERO);
-        let min_d2 = SEPARATION * SEPARATION;
         for a in 0..points.len() {
             let pa = points[a];
-            for b in crowd.near(pa, SEPARATION) {
+            for b in crowd.near(pa, separation(sizes[a], largest)) {
                 let b = b as usize;
                 if b <= a {
                     continue;
                 }
                 let d = points[b] - pa;
                 let d2 = d.length_squared();
-                if d2 >= min_d2 {
+                let apart = separation(sizes[a], sizes[b]);
+                if d2 >= apart * apart {
                     continue;
                 }
                 let dist = d2.sqrt();
                 // Two units on the same spot split east–west.
                 let normal =
                     if dist > Fixed::ZERO { d * (Fixed::ONE / dist) } else { FVec2::new(Fixed::ONE, Fixed::ZERO) };
-                let push = normal * ((SEPARATION - dist) * SEPARATION_PUSH);
+                let push = normal * ((apart - dist) * SEPARATION_PUSH);
                 pushes[a] = pushes[a] - push;
                 pushes[b] += push;
             }
@@ -980,6 +987,7 @@ impl World {
                     progress: b.progress as f32 / head as f32,
                     built: (b.built as f32 / b.kind.build_ticks() as f32).min(1.0),
                     rally: ground(b.rally),
+                    faces_east: faces_east(b.owner),
                     crude: b.crude,
                     health: b.health as f32 / b.kind.health_when(b.built) as f32,
                 });
@@ -996,7 +1004,11 @@ impl World {
             }
         }
         out.shots.clear();
-        out.shots.extend(self.shots.iter().map(|s| (lift(s.from, 0.6), lift(s.to, 0.6))));
+        out.shots.extend(self.shots.iter().map(|s| ShotView {
+            by: s.by,
+            from: lift(s.from, 0.6),
+            to: lift(s.to, 0.6),
+        }));
         for p in 0..PLAYERS {
             out.fuel[p as usize] = self.fuel[p as usize];
             out.command[p as usize] = self.command[p as usize];
@@ -1014,6 +1026,17 @@ fn slide(nav: &NavGrid, bounds: (FVec2, FVec2), pos: FVec2, delta: FVec2) -> FVe
         .into_iter()
         .find(|p| nav.is_walkable(*p))
         .unwrap_or(pos)
+}
+
+/// How far apart the centres of two units of these sizes stay.
+fn separation(a: Fixed, b: Fixed) -> Fixed {
+    (a + b) * Fixed::HALF + SEPARATION_GAP
+}
+
+/// Slots far enough apart that separation never pushes anyone off theirs.
+fn formation_spacing(kinds: impl Iterator<Item = UnitKind>) -> Fixed {
+    let largest = kinds.map(|k| k.stats().size).max().unwrap_or(Fixed::ZERO);
+    FORMATION_SPACING.max(separation(largest, largest) + Fixed::from_ratio(2, 5))
 }
 
 /// Offset of slot `slot` of `count` in a square grid of `spacing` centred on the origin.
@@ -1056,6 +1079,8 @@ pub struct BuildingView {
     /// How far along the building's own construction is; 1 once it works.
     pub built: f32,
     pub rally: [f32; 3],
+    /// Whether its door faces east (+x); otherwise it faces west.
+    pub faces_east: bool,
     pub crude: i32,
     /// Remaining health, 0 to 1 of what it would have undamaged.
     pub health: f32,
@@ -1080,6 +1105,14 @@ pub struct DepositView {
     pub crude: i32,
 }
 
+/// A shot fired this tick, muzzle to target, in world space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShotView {
+    pub by: Entity,
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub tick: u64,
@@ -1087,8 +1120,7 @@ pub struct Snapshot {
     pub buildings: Vec<BuildingView>,
     pub deposits: Vec<DepositView>,
     pub points: Vec<PointView>,
-    /// Shots fired this tick, muzzle to target, in world space.
-    pub shots: Vec<([f32; 3], [f32; 3])>,
+    pub shots: Vec<ShotView>,
     pub fuel: [i32; PLAYERS as usize],
     pub command: [i32; PLAYERS as usize],
     /// Supply in use per player, and the most it may use.
@@ -1108,6 +1140,16 @@ mod tests {
             vec![FVec2::from_ints(-1, -1), FVec2::from_ints(1, -1), FVec2::from_ints(-1, 1), FVec2::from_ints(1, 1)]
         );
         assert_eq!(grid_offset(0, 1, FORMATION_SPACING), FVec2::ZERO);
+    }
+
+    #[test]
+    fn formations_leave_room_for_their_biggest_unit() {
+        use UnitKind::{Rifleman, Tank};
+        assert_eq!(formation_spacing([Rifleman, Rifleman].into_iter()), FORMATION_SPACING);
+        let mixed = formation_spacing([Rifleman, Tank].into_iter());
+        let tank = Tank.stats().size;
+        assert!(mixed > separation(tank, tank), "{mixed:?}");
+        assert_eq!(separation(Rifleman.stats().size, Rifleman.stats().size), Fixed::from_ratio(7, 5));
     }
 
     #[test]

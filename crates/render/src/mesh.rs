@@ -1,7 +1,7 @@
 //! CPU-side mesh data, built here and uploaded once by the renderer.
 
 use bytemuck::{Pod, Zeroable};
-use glam::Vec3;
+use glam::{Affine3A, Mat4, Vec3};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -15,6 +15,93 @@ pub struct Vertex {
 pub struct MeshData {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
+}
+
+/// One corner of a model. Matches the model shader's vertex inputs.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct ModelVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    /// Linear RGB, then how much of the owner's colour replaces it (0 to 1).
+    pub color: [f32; 4],
+    /// Roughness, metallic, glow, and how worn this edge is.
+    pub surface: [f32; 4],
+    /// Metres along a caterpillar track, or negative if this is not one.
+    pub tread: f32,
+}
+
+/// A model's triangles, winding as in [`MeshData`].
+#[derive(Clone, Debug, Default)]
+pub struct ModelMesh {
+    pub vertices: Vec<ModelVertex>,
+    pub indices: Vec<u32>,
+}
+
+/// One copy of a model in the scene. Matches the model shader's instance inputs.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct ModelInstance {
+    /// The rows of its transform, which may turn, move and evenly scale.
+    pub rows: [[f32; 4]; 3],
+    /// The owner's colour (linear RGB), then how far its tracks have run in metres.
+    pub team: [f32; 4],
+    /// A colour laid over everything, and how strongly (0 to 1).
+    pub tint: [f32; 4],
+    /// Any number; copies with different ones weather differently.
+    pub seed: f32,
+}
+
+impl ModelInstance {
+    pub fn new(transform: Affine3A, team: [f32; 3]) -> ModelInstance {
+        let m = Mat4::from(transform).transpose();
+        ModelInstance {
+            rows: [m.x_axis.to_array(), m.y_axis.to_array(), m.z_axis.to_array()],
+            team: [team[0], team[1], team[2], 0.0],
+            tint: [0.0; 4],
+            seed: 0.0,
+        }
+    }
+
+    /// Where the model's origin is.
+    pub fn position(&self) -> Vec3 {
+        Vec3::new(self.rows[0][3], self.rows[1][3], self.rows[2][3])
+    }
+}
+
+/// Everything to draw this frame but the terrain, grouped by model.
+#[derive(Clone, Debug, Default)]
+pub struct DrawList {
+    by_model: Vec<Vec<ModelInstance>>,
+}
+
+impl DrawList {
+    /// Empties the list, keeping its memory for the next frame.
+    pub fn clear(&mut self) {
+        self.by_model.iter_mut().for_each(Vec::clear);
+    }
+
+    /// Adds a copy of the model at `model` in the list the renderer was given.
+    pub fn push(&mut self, model: u32, instance: ModelInstance) {
+        let model = model as usize;
+        if self.by_model.len() <= model {
+            self.by_model.resize_with(model + 1, Vec::new);
+        }
+        self.by_model[model].push(instance);
+    }
+
+    /// The copies of each model, by model number.
+    pub fn by_model(&self) -> &[Vec<ModelInstance>] {
+        &self.by_model
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_model.iter().map(Vec::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// A grid mesh from `(cells + 1)²` corner heights in row-major order (rows run along +z).
@@ -83,6 +170,24 @@ mod tests {
             let n = Vec3::from(mesh.vertices[tri[0] as usize].normal);
             assert!(face.dot(n) > 0.0, "triangle {tri:?} winds against its normal");
         }
+    }
+
+    #[test]
+    fn an_instance_keeps_its_transform_and_a_list_groups_by_model() {
+        let turn = Affine3A::from_rotation_translation(glam::Quat::from_rotation_y(0.7), Vec3::new(1.0, 2.0, 3.0));
+        let i = ModelInstance::new(turn, [0.1, 0.2, 0.3]);
+        let p = Vec3::new(4.0, 5.0, 6.0);
+        let placed = Vec3::from_array(i.rows.map(|r| glam::Vec4::from(r).dot(p.extend(1.0))));
+        assert!((placed - turn.transform_point3(p)).length() < 1e-5);
+        assert_eq!(i.position(), Vec3::new(1.0, 2.0, 3.0));
+
+        let mut list = DrawList::default();
+        for model in [2, 0, 2] {
+            list.push(model, i);
+        }
+        assert_eq!(list.by_model().iter().map(Vec::len).collect::<Vec<_>>(), [1, 0, 2]);
+        list.clear();
+        assert!(list.is_empty());
     }
 
     #[test]

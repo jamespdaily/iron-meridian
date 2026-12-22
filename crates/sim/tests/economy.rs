@@ -239,3 +239,25 @@ fn the_ai_builds_up_from_its_income() {
     assert!(fighters >= 6, "built an army: {fighters}");
     assert!(units_of(&w, 0, UnitKind::Rifleman).is_empty(), "the idle player built nothing");
 }
+
+#[test]
+fn trucks_keep_their_own_width_apart_in_formation() {
+    let mut w = world(4);
+    let trucks = units_of(&w, 0, UnitKind::Truck);
+    let target = FVec2::from_ints(64, 100);
+    order(&mut w, 0, Order::MoveTo { units: trucks.clone(), target });
+    // Each goes back to work as it arrives, so look once all are close by.
+    let near = |w: &World| trucks.iter().all(|t| (w.position(*t).unwrap() - target).length() < Fixed::from_int(5));
+    while !near(&w) {
+        w.step(&[]);
+        assert!(w.tick() < 1200, "the trucks never gathered");
+    }
+    // The push that parts them is gentle, so allow a little squeeze.
+    let size = UnitKind::Truck.stats().size * Fixed::from_ratio(9, 10);
+    for (i, a) in trucks.iter().enumerate() {
+        for b in &trucks[i + 1..] {
+            let gap = (w.position(*a).unwrap() - w.position(*b).unwrap()).length();
+            assert!(gap >= size, "trucks {gap:?} apart are inside each other");
+        }
+    }
+}

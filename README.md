@@ -5,7 +5,7 @@ A dieselpunk real-time strategy game on a custom Rust + Vulkan engine. Personal 
 - [Game design](docs/game-design.md): pillars, factions, systems, UI and art direction, phases
 - [Technical architecture](docs/architecture.md): engine, deterministic simulation, renderer, UI, assets, tools
 
-**Status:** Phase 3 (a full match against the computer) done. Phase 4 (the Diesel Bloc at final quality) is under way: the lighting is in; units and buildings are still cubes.
+**Status:** Phase 3 (a full match against the computer) done. Phase 4 (the Diesel Bloc at final quality) is under way: the lighting and the Bloc's units and buildings are in; battle effects, sound and the game UI are next.
 
 ## Build and run
 
@@ -18,6 +18,7 @@ cargo run --release                 # play a match against the computer (vsync o
 cargo run --release -- --battle     # the Phase 2 test scene: two armies of 500, no bases
 cargo run --release -- --no-vsync   # uncapped frame rate
 cargo run --release -- --screenshot out.png --ticks 200   # headless render to PNG
+cargo run --release -- --screenshot out.png --ticks 1400 --camera 65,274,12,60   # ... from up close
 cargo run --release -- --debug-ui   # start with the debug panel open
 cargo run --release -- --no-ai      # the red side does nothing
 cargo run --release --features profile   # stream timings to Tracy

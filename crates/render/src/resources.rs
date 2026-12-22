@@ -39,10 +39,17 @@ impl Buffer {
 
     /// Copies `data` to the start of a host-visible buffer.
     pub fn write<T: bytemuck::Pod>(&mut self, data: &[T]) {
+        self.write_at(0, data);
+    }
+
+    /// Copies `data` in as elements `first..` of a host-visible buffer of `T`.
+    pub fn write_at<T: bytemuck::Pod>(&mut self, first: usize, data: &[T]) {
         let bytes: &[u8] = bytemuck::cast_slice(data);
-        assert!(bytes.len() as u64 <= self.size, "write of {} bytes into a {}-byte buffer", bytes.len(), self.size);
+        let start = first * size_of::<T>();
+        let end = start + bytes.len();
+        assert!(end as u64 <= self.size, "write up to byte {end} of a {}-byte buffer", self.size);
         let mapped = self.allocation.as_mut().and_then(|a| a.mapped_slice_mut()).expect("buffer is not host-visible");
-        mapped[..bytes.len()].copy_from_slice(bytes);
+        mapped[start..end].copy_from_slice(bytes);
     }
 
     pub fn read(&self, len: usize) -> &[u8] {
