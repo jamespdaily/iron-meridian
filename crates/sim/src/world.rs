@@ -2,11 +2,15 @@
 
 mod construction;
 mod economy;
+mod territory;
 
 pub use construction::{BUILD_RADIUS, FIELD_REBUILDS_PER_TICK, Refusal};
 pub use economy::{
     Building, BuildingKind, CARGO, DEPOSIT_CRUDE, Deposit, Harvester, Job, LOAD_TICKS, QUEUE_LIMIT, REACH, START_FUEL,
-    START_TRUCKS, SUPPLY_CAP, UnitKind, UnitStats,
+    START_TRUCKS, UnitKind, UnitStats,
+};
+pub use territory::{
+    BASE_SUPPLY, CAPTURE_RADIUS, CAPTURE_TICKS, COMMAND_INTERVAL, CapturePoint, START_COMMAND, SUPPLY_PER_POINT,
 };
 
 use crate::grid::CellIndex;
@@ -128,6 +132,10 @@ const SETTLE_PASSES: u32 = 200;
 /// `STALL_TICKS` counts as arrived: someone is standing on its spot.
 const NEAR_ENOUGH: Fixed = Fixed::from_int(3);
 const STALL_TICKS: u16 = 20;
+/// Terrains tried for a match before settling for one that isn't connected,
+/// and the step between their seeds. About one in thirty needs a second try.
+const TERRAIN_ATTEMPTS: u64 = 16;
+const TERRAIN_RETRY: u64 = 0x9e37_79b9_7f4a_7c15;
 const MIN_SPEED: Fixed = Fixed::from_int(3);
 const MAX_SPEED: Fixed = Fixed::from_int(8);
 
@@ -150,7 +158,11 @@ pub struct World {
     /// Buildings have an owner but no position or mover: they are not units.
     buildings: Storage<Building>,
     deposits: Storage<Deposit>,
+    points: Storage<CapturePoint>,
     fuel: [i32; PLAYERS as usize],
+    command: [i32; PLAYERS as usize],
+    /// Players have bases, so losing the headquarters loses the match.
+    bases: bool,
     /// Shots fired on the last tick.
     shots: Vec<Shot>,
     scratch: Scratch,
@@ -171,8 +183,32 @@ struct Scratch {
 
 impl World {
     pub fn new(config: &SimConfig) -> World {
-        let terrain = Terrain::generate(config.seed, config.terrain_cells, config.cell_size);
-        World::with_terrain(config, terrain)
+        let generate = |attempt: u64| {
+            let seed = config.seed.wrapping_add(attempt.wrapping_mul(TERRAIN_RETRY));
+            World::with_terrain(config, Terrain::generate(seed, config.terrain_cells, config.cell_size))
+        };
+        // Cliffs sometimes cut a base or a deposit off, which can leave a match
+        // nobody can win. Try other terrain until everything connects.
+        let mut world = generate(0);
+        for attempt in 1..TERRAIN_ATTEMPTS {
+            if world.is_connected() {
+                break;
+            }
+            world = generate(attempt);
+        }
+        world
+    }
+
+    /// Whether armies can walk between everything that matters in a match:
+    /// every unit, building, deposit and capture point. True without bases.
+    pub fn is_connected(&self) -> bool {
+        let Some(hq) = self.hq(0).and_then(|e| self.buildings.get(e)) else { return true };
+        let Some(field) = self.fields.get(&hq.dock_field) else { return true };
+        let reached = |p: FVec2| field.cost(self.nav.cell_at(p)) != UNREACHABLE;
+        self.positions.iter().all(|(_, p)| reached(*p))
+            && self.buildings.iter().all(|(_, b)| reached(b.dock) && reached(b.rally))
+            && self.deposits.iter().all(|(_, d)| reached(d.at))
+            && self.points.iter().all(|(_, p)| reached(p.at))
     }
 
     /// A world on the given terrain; `config`'s terrain fields are ignored.
@@ -204,7 +240,10 @@ impl World {
             harvesters: Storage::new(),
             buildings: Storage::new(),
             deposits: Storage::new(),
+            points: Storage::new(),
             fuel: [0; PLAYERS as usize],
+            command: [0; PLAYERS as usize],
+            bases: config.bases,
             shots: Vec::new(),
             scratch,
         };
@@ -315,13 +354,25 @@ impl World {
         self.soldiers.iter().filter(|(e, _)| self.owners.get(*e) == Some(&player)).count()
     }
 
-    /// The last player with an army, once every other army is gone.
+    /// Whether `player` is still in the match: its headquarters stands or, in
+    /// a battle without bases, it has units left.
+    pub fn is_standing(&self, player: PlayerId) -> bool {
+        if self.bases { self.hq(player).is_some() } else { self.army_size(player) > 0 }
+    }
+
+    /// The last player standing, once every other is beaten.
     pub fn winner(&self) -> Option<PlayerId> {
-        let mut alive = (0..PLAYERS).filter(|p| self.army_size(*p) > 0);
-        match (alive.next(), alive.next()) {
+        let mut standing = (0..PLAYERS).filter(|p| self.is_standing(*p));
+        match (standing.next(), standing.next()) {
             (Some(p), None) => Some(p),
             _ => None,
         }
+    }
+
+    /// Whether the match is decided. With no [`World::winner`] it is a draw:
+    /// the last two fell on the same tick.
+    pub fn is_over(&self) -> bool {
+        (0..PLAYERS).filter(|p| self.is_standing(*p)).count() < 2
     }
 
     /// Advances one tick: applies `commands` in order, then runs the systems.
@@ -332,6 +383,7 @@ impl World {
         self.refresh_fields();
         self.construct();
         self.fight();
+        self.run_points();
         self.run_economy();
         self.move_units();
         self.separate();
@@ -375,14 +427,22 @@ impl World {
                 self.drop_unused_fields();
             }
             Order::Attack { units, target } => {
-                let enemy =
-                    self.owners.get(*target).is_some_and(|o| *o != command.player) && self.soldiers.contains(*target);
-                if !enemy {
+                let enemy = self.owners.get(*target).is_some_and(|o| *o != command.player);
+                let building = self.buildings.get(*target).map(|b| b.dock);
+                if !enemy || (building.is_none() && !self.soldiers.contains(*target)) {
                     return;
                 }
                 let armed = |e: &Entity| self.kinds.get(*e).is_some_and(|k| k.armed());
-                for e in owned(self, units).into_iter().filter(armed).collect::<Vec<_>>() {
-                    if let Some(mover) = self.movers.get_mut(e) {
+                let units: Vec<Entity> = owned(self, units).into_iter().filter(armed).collect();
+                // A building can be far off behind cliffs, but it stays put, so
+                // walk there by flow field instead of chasing in a straight line.
+                if let Some(door) = building {
+                    self.order_move(&units, door, true);
+                }
+                for e in units {
+                    if building.is_none()
+                        && let Some(mover) = self.movers.get_mut(e)
+                    {
                         *mover = Mover { moving: false, attack_move: false, field: None, direct: false, ..*mover };
                     }
                     if let Some(s) = self.soldiers.get_mut(e) {
@@ -502,7 +562,26 @@ impl World {
     /// visited in never decides who wins a duel.
     fn fight(&mut self) {
         self.gather_units();
-        let World { entities, positions, owners, movers, soldiers, kinds, harvesters, shots, scratch, .. } = self;
+        let half_cell = self.nav_cell_size() * Fixed::HALF;
+        let World {
+            entities,
+            positions,
+            owners,
+            movers,
+            soldiers,
+            kinds,
+            harvesters,
+            buildings,
+            nav,
+            shots,
+            scratch,
+            ..
+        } = self;
+        // Buildings are hit, and ranges to them measured, at the nearest point of their walls.
+        let wall = |b: &Building, from: FVec2| {
+            let half = half_cell * Fixed::from_int(b.kind.footprint() as i32);
+            from.clamp(b.centre - FVec2::new(half, half), b.centre + FVec2::new(half, half))
+        };
         let Scratch { units, points, search, .. } = scratch;
         search.rebuild(points);
         shots.clear();
@@ -521,10 +600,11 @@ impl World {
             let idle = mover.is_none_or(|m| !m.moving);
             // Idle units shoot what comes into range; attack-moving units look further.
             let reach = if attack_move { ACQUIRE_RANGE.max(range) } else { range };
+            let aim = |t: Entity| positions.get(t).copied().or_else(|| Some(wall(buildings.get(t)?, pos)));
             if let Some(t) = s.target {
-                let keep = match (positions.get(t), owners.get(t)) {
+                let keep = match (aim(t), owners.get(t)) {
                     (Some(tp), Some(o)) if Some(*o) != me && entities.is_alive(t) => {
-                        s.ordered || (*tp - pos).length_squared() <= reach * reach
+                        s.ordered || (tp - pos).length_squared() <= reach * reach
                     }
                     _ => false,
                 };
@@ -533,27 +613,50 @@ impl World {
                     s.ordered = false;
                 }
             }
-            if s.target.is_none() && (attack_move || idle) {
-                s.target = search
+            // Beyond gun range, only fight what can be walked straight to:
+            // chasing an enemy up on a cliff would pin the unit below it.
+            let reachable = |tp: FVec2| (tp - pos).length_squared() <= range * range || nav.line_clear(pos, tp);
+            if !s.ordered && s.target.and_then(aim).is_some_and(|tp| !reachable(tp)) {
+                s.target = None;
+            }
+            // Shooting a building never keeps a unit from an enemy that shoots back.
+            let sieging = s.target.is_some_and(|t| buildings.contains(t));
+            if (s.target.is_none() || (sieging && !s.ordered)) && (attack_move || idle) {
+                let enemy = search
                     .near(pos, reach)
                     .map(|i| i as usize)
                     .filter(|&i| owners.get(units[i]).copied() != me)
                     .map(|i| ((points[i] - pos).length_squared(), units[i]))
                     .filter(|(d2, _)| *d2 <= reach * reach)
                     .min()
-                    .map(|(_, t)| t);
+                    .map(|(_, t)| t)
+                    .filter(|t| aim(*t).is_some_and(reachable));
+                // Buildings only once in range: they stay put, so there is no chase.
+                let building = || {
+                    let in_range = |b: &Building| (wall(b, pos) - pos).length_squared();
+                    buildings
+                        .iter()
+                        .filter(|(_, b)| Some(b.owner) != me)
+                        .map(|(e, b)| (in_range(b), e))
+                        .filter(|(d2, _)| *d2 <= range * range)
+                        .min()
+                        .map(|(_, t)| t)
+                };
+                s.target = enemy.or(s.target).or_else(building);
             }
             s.cooldown = s.cooldown.saturating_sub(1);
-            s.stance = match s.target.and_then(|t| Some((t, *positions.get(t)?))) {
+            s.stance = match s.target.and_then(|t| Some((t, aim(t)?))) {
                 None => Stance::Free,
                 Some((t, tp)) if (tp - pos).length_squared() <= range * range => {
                     if s.cooldown == 0 {
                         s.cooldown = stats.cooldown;
                         shots.push(Shot { from: pos, to: tp });
-                        hits.push((t, stats.damage));
+                        hits.push((t, if buildings.contains(t) { stats.siege } else { stats.damage }));
                     }
                     Stance::Firing
                 }
+                // On the way to a building it was told to destroy: keep to the path.
+                Some((t, _)) if s.ordered && attack_move && buildings.contains(t) => Stance::Free,
                 Some((_, tp)) if s.ordered || attack_move => Stance::Chasing(tp),
                 Some(_) => {
                     s.target = None;
@@ -564,8 +667,11 @@ impl World {
         for (t, damage) in hits {
             if let Some(s) = soldiers.get_mut(t) {
                 s.health -= damage;
+            } else if let Some(b) = buildings.get_mut(t) {
+                b.health -= damage;
             }
         }
+        let ruins: Vec<Entity> = entities.iter().filter(|e| buildings.get(*e).is_some_and(|b| b.health <= 0)).collect();
         let dead: Vec<Entity> =
             units.iter().copied().filter(|e| soldiers.get(*e).is_some_and(|s| s.health <= 0)).collect();
         for e in &dead {
@@ -577,6 +683,9 @@ impl World {
             kinds.remove(*e);
             harvesters.remove(*e);
         }
+        for e in ruins {
+            self.destroy_building(e);
+        }
         if !dead.is_empty() {
             self.drop_unused_fields();
         }
@@ -587,7 +696,7 @@ impl World {
     /// at its slot when the line is clear and down its flow field when not.
     fn move_units(&mut self) {
         let bounds = self.bounds();
-        let World { movers, positions, soldiers, nav, fields, tick, .. } = self;
+        let World { movers, positions, soldiers, nav, fields, stale_fields, tick, .. } = self;
         let mut finished = false;
         for (e, mover) in movers.iter_mut() {
             let Some(pos) = positions.get_mut(e) else { continue };
@@ -628,7 +737,8 @@ impl World {
             }
             let cell = nav.cell_at(*pos);
             let field = mover.field.and_then(|id| fields.get(&id));
-            if field.is_some_and(|f| f.cost(cell) == UNREACHABLE) {
+            let current = mover.field.is_some_and(|id| !stale_fields.contains(&id));
+            if current && field.is_some_and(|f| f.cost(cell) == UNREACHABLE) {
                 // Cut off from the target, for instance in another valley from the
                 // rest of the group: give up.
                 *mover = Mover { moving: false, attack_move: false, field: None, direct: false, ..*mover };
@@ -729,8 +839,8 @@ impl World {
         // Fields are rebuilt from their orders, so their ids say all that matters.
         h.write_u32(self.next_field);
         h.write_u64(self.entities.len() as u64);
-        for fuel in self.fuel {
-            h.write_u32(fuel as u32);
+        for amount in self.fuel.iter().chain(&self.command) {
+            h.write_u32(*amount as u32);
         }
         h.write_u32(self.stale_fields.len() as u32);
         for id in &self.stale_fields {
@@ -815,6 +925,13 @@ impl World {
                 h.write_u32(b.crude as u32);
                 h.write_u32(b.refine_timer);
                 h.write_u32(b.built);
+                h.write_u32(b.health as u32);
+            }
+            if let Some(p) = self.points.get(e) {
+                h.write_fvec2(p.at);
+                h.write_u8(p.side.unwrap_or(PlayerId::MAX));
+                h.write_u32(p.grip);
+                h.write_u8(p.held as u8);
             }
             if let Some(d) = self.deposits.get(e) {
                 h.write_fvec2(d.at);
@@ -831,6 +948,7 @@ impl World {
         out.units.clear();
         out.buildings.clear();
         out.deposits.clear();
+        out.points.clear();
         let ground = |p: FVec2| [p.x.to_f32(), self.terrain.height_at(p).to_f32(), p.y.to_f32()];
         let lift = |p: FVec2, by: f32| {
             let [x, y, z] = ground(p);
@@ -863,6 +981,15 @@ impl World {
                     built: (b.built as f32 / b.kind.build_ticks() as f32).min(1.0),
                     rally: ground(b.rally),
                     crude: b.crude,
+                    health: b.health as f32 / b.kind.health_when(b.built) as f32,
+                });
+            } else if let Some(p) = self.points.get(e) {
+                out.points.push(PointView {
+                    entity: e,
+                    position: ground(p.at),
+                    owner: p.owner(),
+                    side: p.side,
+                    grip: p.grip as f32 / CAPTURE_TICKS as f32,
                 });
             } else if let Some(d) = self.deposits.get(e) {
                 out.deposits.push(DepositView { entity: e, position: ground(d.at), crude: d.crude });
@@ -872,7 +999,9 @@ impl World {
         out.shots.extend(self.shots.iter().map(|s| (lift(s.from, 0.6), lift(s.to, 0.6))));
         for p in 0..PLAYERS {
             out.fuel[p as usize] = self.fuel[p as usize];
+            out.command[p as usize] = self.command[p as usize];
             out.supply[p as usize] = self.supply_used(p);
+            out.supply_cap[p as usize] = self.supply_cap(p);
         }
     }
 }
@@ -928,6 +1057,20 @@ pub struct BuildingView {
     pub built: f32,
     pub rally: [f32; 3],
     pub crude: i32,
+    /// Remaining health, 0 to 1 of what it would have undamaged.
+    pub health: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointView {
+    pub entity: Entity,
+    pub position: [f32; 3],
+    /// Who holds it.
+    pub owner: Option<PlayerId>,
+    /// Whose grip it is, held or not yet.
+    pub side: Option<PlayerId>,
+    /// How firm that grip is, 0 to 1.
+    pub grip: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -943,11 +1086,14 @@ pub struct Snapshot {
     pub units: Vec<UnitView>,
     pub buildings: Vec<BuildingView>,
     pub deposits: Vec<DepositView>,
+    pub points: Vec<PointView>,
     /// Shots fired this tick, muzzle to target, in world space.
     pub shots: Vec<([f32; 3], [f32; 3])>,
     pub fuel: [i32; PLAYERS as usize],
-    /// Supply in use per player; the cap is [`SUPPLY_CAP`].
+    pub command: [i32; PLAYERS as usize],
+    /// Supply in use per player, and the most it may use.
     pub supply: [u32; PLAYERS as usize],
+    pub supply_cap: [u32; PLAYERS as usize],
 }
 
 #[cfg(test)]

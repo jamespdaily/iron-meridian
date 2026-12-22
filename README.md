@@ -30,7 +30,7 @@ cargo run --release -- --help
 | Q / E, or middle-drag | Rotate |
 | Mouse wheel | Zoom |
 | Left-click / left-drag | Select your units (olive); Shift adds to the selection |
-| Right-click | Move the selection to that spot, in formation (ignoring enemies); on an enemy unit, attack it |
+| Right-click | Move the selection to that spot, in formation (ignoring enemies); on an enemy unit or building, attack it |
 | F, then left-click | Attack-move: walk there, fighting anything met on the way (right-click or Esc cancels) |
 | X | Stop the selection |
 | Click a building | Select it; its production panel opens at the bottom |
@@ -43,7 +43,12 @@ cargo run --release -- --help
 | F1 | Debug panel: frame-time graph, pause / step / speed, state hash, camera, GPU |
 | Esc | Cancel placing or attack-move, else quit |
 
-**A match:** each side starts with a headquarters, a refinery, a factory, three trucks, eight riflemen and 300 fuel. Trucks haul crude from the dark deposits to whichever refining building will be done with the load soonest, on their own; refining turns crude into fuel at a fixed rate, so more trucks need more refineries. Fuel buys units and buildings; a building is paid for when placed and finishes on its own. The red side adds a second refinery and factory, spends the rest on units, and attacks once it has gathered eight fighters. A side loses when every one of its units is dead (buildings can't be destroyed yet).
+**A match:** destroy the enemy headquarters to win. Each side starts with a headquarters, a refinery, a factory, three trucks, eight riflemen, 300 fuel and 40 Command Points.
+
+- **Fuel:** trucks haul crude from the dark deposits to whichever refining building will be done with the load soonest, on their own. Refining turns crude into fuel at a fixed rate, so more trucks need more refineries. Fuel buys units and buildings; a building is paid for when placed and finishes on its own.
+- **Territory:** five rings on the map are capture points. Stand fighters in one for ten seconds, with no enemy fighter there, to take it. Each point you hold pays Command Points and raises your supply cap by 10. Tanks cost Command Points as well as fuel.
+- **Buildings:** tanks do far more damage to them than riflemen do.
+- **The red side** expands, takes points, defends its base, and pushes at your headquarters with eight or more fighters at a time.
 
 The title bar shows frame rate, frame time, simulation tick time, unit count and GPU.
 Environment: `IM_VALIDATION=1` / `0` forces Vulkan validation on or off; `RUST_LOG=debug` for more logging.

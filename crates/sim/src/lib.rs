@@ -19,10 +19,11 @@ mod world;
 pub use command::{Command, CommandSchedule, Order, PlayerId};
 pub use terrain::Terrain;
 pub use world::{
-    ACQUIRE_RANGE, BUILD_RADIUS, Building, BuildingKind, BuildingView, CARGO, COOLDOWN, DAMAGE, DEPOSIT_CRUDE, Deposit,
-    DepositView, FIELD_REBUILDS_PER_TICK, Harvester, Job, LOAD_TICKS, MAX_HEALTH, Mover, PLAYERS, QUEUE_LIMIT, REACH,
-    Refusal, START_FUEL, START_TRUCKS, SUPPLY_CAP, Shot, SimConfig, Snapshot, Soldier, Stance, UnitKind, UnitStats,
-    UnitView, WEAPON_RANGE, World,
+    ACQUIRE_RANGE, BASE_SUPPLY, BUILD_RADIUS, Building, BuildingKind, BuildingView, CAPTURE_RADIUS, CAPTURE_TICKS,
+    CARGO, COMMAND_INTERVAL, COOLDOWN, CapturePoint, DAMAGE, DEPOSIT_CRUDE, Deposit, DepositView,
+    FIELD_REBUILDS_PER_TICK, Harvester, Job, LOAD_TICKS, MAX_HEALTH, Mover, PLAYERS, PointView, QUEUE_LIMIT, REACH,
+    Refusal, START_COMMAND, START_FUEL, START_TRUCKS, SUPPLY_PER_POINT, Shot, SimConfig, Snapshot, Soldier, Stance,
+    UnitKind, UnitStats, UnitView, WEAPON_RANGE, World,
 };
 
 use im_core::Fixed;

@@ -22,7 +22,7 @@ pub enum Order {
     MoveTo { units: Vec<Entity>, target: FVec2 },
     /// Halt where they stand, dropping any target.
     Stop { units: Vec<Entity> },
-    /// Chase and shoot one enemy unit until it dies.
+    /// Chase and shoot one enemy unit, or go and shoot one enemy building, until it is gone.
     Attack { units: Vec<Entity>, target: Entity },
     /// Move like `MoveTo`, but fight any enemy met on the way, then carry on.
     AttackMove { units: Vec<Entity>, target: FVec2 },

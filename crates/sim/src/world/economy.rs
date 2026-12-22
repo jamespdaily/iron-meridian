@@ -5,7 +5,7 @@
 //! at a fixed rate, so a player who adds trucks without refineries stockpiles
 //! crude instead of fuel. Slow to start, then it snowballs.
 
-use super::{FieldId, Mover, Soldier, Stance, World};
+use super::{FieldId, Mover, START_COMMAND, Soldier, Stance, World};
 use crate::nav::{FlowField, UNREACHABLE};
 use crate::{Order, PlayerId, TICK_DT};
 use im_core::{FVec2, Fixed};
@@ -24,6 +24,8 @@ pub struct UnitStats {
     pub health: i32,
     /// Damage per shot; zero for unarmed units.
     pub damage: i32,
+    /// Damage per shot against buildings.
+    pub siege: i32,
     pub range: Fixed,
     /// Ticks between shots.
     pub cooldown: u16,
@@ -33,6 +35,8 @@ pub struct UnitStats {
     pub size: Fixed,
     /// Fuel to queue one.
     pub cost: i32,
+    /// Command Points to queue one.
+    pub command: i32,
     /// Ticks to build one.
     pub build_ticks: u32,
     /// Share of the supply cap one takes.
@@ -47,33 +51,39 @@ impl UnitKind {
             UnitKind::Rifleman => UnitStats {
                 health: 100,
                 damage: 10,
+                siege: 5,
                 range: Fixed::from_int(12),
                 cooldown: 20,
                 speed: Fixed::from_int(5),
                 size: Fixed::from_ratio(6, 5),
                 cost: 50,
+                command: 0,
                 build_ticks: 6 * 20,
                 supply: 1,
             },
             UnitKind::Tank => UnitStats {
                 health: 400,
                 damage: 40,
+                siege: 80,
                 range: Fixed::from_int(16),
                 cooldown: 50,
                 speed: Fixed::from_int(4),
                 size: Fixed::from_ratio(12, 5),
                 cost: 150,
+                command: 20,
                 build_ticks: 12 * 20,
                 supply: 3,
             },
             UnitKind::Truck => UnitStats {
                 health: 150,
                 damage: 0,
+                siege: 0,
                 range: Fixed::ZERO,
                 cooldown: 0,
                 speed: Fixed::from_int(6),
                 size: Fixed::from_ratio(9, 5),
                 cost: 75,
+                command: 0,
                 build_ticks: 8 * 20,
                 supply: 1,
             },
@@ -138,6 +148,15 @@ impl BuildingKind {
         }
     }
 
+    /// Damage one takes before it is destroyed.
+    pub const fn health(self) -> i32 {
+        match self {
+            BuildingKind::Hq => 3000,
+            BuildingKind::Refinery => 1200,
+            BuildingKind::Factory => 1500,
+        }
+    }
+
     /// Ticks to build one.
     pub const fn build_ticks(self) -> u32 {
         match self {
@@ -145,6 +164,12 @@ impl BuildingKind {
             BuildingKind::Refinery => 20 * 20,
             BuildingKind::Factory => 25 * 20,
         }
+    }
+
+    /// Undamaged health after `built` ticks of construction.
+    pub fn health_when(self, built: u32) -> i32 {
+        let (full, ticks) = (self.health(), self.build_ticks());
+        full / 10 + (full - full / 10) * built.min(ticks) as i32 / ticks as i32
     }
 
     pub fn name(self) -> &'static str {
@@ -180,11 +205,20 @@ pub struct Building {
     pub refine_timer: u32,
     /// Ticks of construction done; the building works once this reaches its build time.
     pub built: u32,
+    pub health: i32,
 }
 
 impl Building {
     pub fn is_complete(&self) -> bool {
         self.built >= self.kind.build_ticks()
+    }
+
+    /// Advances construction by a tick. A site starts at a tenth of its health
+    /// and gains the rest evenly as it goes up, keeping any damage taken.
+    pub(super) fn raise(&mut self) {
+        let before = self.kind.health_when(self.built);
+        self.built += 1;
+        self.health += self.kind.health_when(self.built) - before;
     }
 }
 
@@ -229,8 +263,6 @@ pub const LOAD_TICKS: u16 = 60;
 pub const REACH: Fixed = Fixed::from_int(5);
 /// Most units a building's queue holds.
 pub const QUEUE_LIMIT: usize = 5;
-/// Army-size limit until territory raises it.
-pub const SUPPLY_CAP: u32 = 60;
 /// Fuel each player starts with.
 pub const START_FUEL: i32 = 300;
 /// Crude in each deposit.
@@ -285,6 +317,8 @@ impl World {
             }
         }
         self.fuel.fill(START_FUEL);
+        self.command.fill(START_COMMAND);
+        self.place_points();
     }
 
     /// Adds a building on an already blocked footprint, with its door facing
@@ -325,6 +359,7 @@ impl World {
                 crude: 0,
                 refine_timer: 0,
                 built,
+                health: kind.health_when(built),
             },
         );
         e
@@ -423,12 +458,14 @@ impl World {
                 if !own(self, *building) {
                     return true;
                 }
-                let cost = kind.stats().cost;
-                let fuel = &mut self.fuel[player as usize];
+                let stats = kind.stats();
+                let (fuel, command) = (&mut self.fuel[player as usize], &mut self.command[player as usize]);
+                let affordable = *fuel >= stats.cost && *command >= stats.command;
                 let Some(b) = self.buildings.get_mut(*building) else { return true };
                 let open = b.built >= b.kind.build_ticks();
-                if open && b.kind.produces().contains(kind) && b.queue.len() < QUEUE_LIMIT && *fuel >= cost {
-                    *fuel -= cost;
+                if open && b.kind.produces().contains(kind) && b.queue.len() < QUEUE_LIMIT && affordable {
+                    *fuel -= stats.cost;
+                    *command -= stats.command;
                     b.queue.push(*kind);
                 }
             }
@@ -439,6 +476,7 @@ impl World {
                 let Some(b) = self.buildings.get_mut(*building) else { return true };
                 if let Some(kind) = b.queue.pop() {
                     self.fuel[player as usize] += kind.stats().cost;
+                    self.command[player as usize] += kind.stats().command;
                     if b.queue.is_empty() {
                         b.progress = 0;
                     }
@@ -623,6 +661,7 @@ impl World {
     /// owner is at the supply cap.
     fn produce(&mut self) {
         let mut used: Vec<u32> = (0..crate::PLAYERS).map(|p| self.supply_used(p)).collect();
+        let cap: Vec<u32> = (0..crate::PLAYERS).map(|p| self.supply_cap(p)).collect();
         let sites: Vec<Entity> = self.buildings.iter().filter(|(_, b)| !b.queue.is_empty()).map(|(e, _)| e).collect();
         for site in sites {
             let Some(b) = self.buildings.get_mut(site) else { continue };
@@ -632,7 +671,7 @@ impl World {
                 b.progress += 1;
             }
             let owner = b.owner as usize;
-            if b.progress < stats.build_ticks || used[owner] + stats.supply > SUPPLY_CAP {
+            if b.progress < stats.build_ticks || used[owner] + stats.supply > cap[owner] {
                 continue;
             }
             b.queue.remove(0);

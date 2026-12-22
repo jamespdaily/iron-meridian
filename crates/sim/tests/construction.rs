@@ -178,3 +178,18 @@ fn the_ai_expands_its_base() {
     assert_eq!(refineries.len(), 2);
     assert!(refineries.iter().all(|b| w.building(*b).unwrap().is_complete()));
 }
+
+#[test]
+fn a_building_cannot_close_a_gap() {
+    // A cliff wall along x = 36 with a ten-metre gap at y = 59 to 69.
+    let side = CELLS + 1;
+    let wall = |k: u32| {
+        let (x, y) = (k % side, k / side);
+        let gap = (30..=34).contains(&y);
+        if x == 18 && !gap { Fixed::from_int(20) } else { Fixed::ZERO }
+    };
+    let w = world_on(0, (0..side * side).map(wall).collect());
+    assert_eq!(w.can_place(0, BuildingKind::Refinery, FVec2::from_ints(36, 64)), Err(Refusal::ClosesGap));
+    // Up against a cliff is fine: there is still a way round.
+    assert!(w.can_place(0, BuildingKind::Refinery, FVec2::from_ints(30, 54)).is_ok());
+}

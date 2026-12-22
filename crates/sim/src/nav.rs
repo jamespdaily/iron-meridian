@@ -37,6 +37,8 @@ pub struct NavGrid {
     cells: u32,
     cell_size: Fixed,
     blocked: Vec<bool>,
+    /// Blocked by the ground itself, whatever is built on it.
+    impassable: Vec<bool>,
 }
 
 impl NavGrid {
@@ -59,13 +61,13 @@ impl NavGrid {
                 blocked.push(steep);
             }
         }
-        NavGrid { cells, cell_size, blocked }
+        NavGrid { cells, cell_size, impassable: blocked.clone(), blocked }
     }
 
     /// A grid with the given blocked cells, row-major; for tests and tools.
     pub fn from_blocked(cells: u32, cell_size: Fixed, blocked: Vec<bool>) -> NavGrid {
         assert_eq!(blocked.len(), (cells * cells) as usize, "one flag per cell");
-        NavGrid { cells, cell_size, blocked }
+        NavGrid { cells, cell_size, impassable: blocked.clone(), blocked }
     }
 
     pub fn cells(&self) -> u32 {
@@ -83,6 +85,11 @@ impl NavGrid {
     /// Marks a cell impassable, for a building's footprint.
     pub(crate) fn block(&mut self, cell: u32) {
         self.blocked[cell as usize] = true;
+    }
+
+    /// Clears a cell a building stood on. Cliffs under it stay blocked.
+    pub(crate) fn unblock(&mut self, cell: u32) {
+        self.blocked[cell as usize] = self.impassable[cell as usize];
     }
 
     pub fn is_blocked(&self, cell: u32) -> bool {

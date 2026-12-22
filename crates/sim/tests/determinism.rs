@@ -71,7 +71,7 @@ fn golden_hash_is_identical_on_every_platform() {
     let hashes = run(42, 240);
     assert_eq!(*hashes.last().unwrap(), GOLDEN_HASH_SEED_42_TICK_240, "got {:#018x}", hashes.last().unwrap());
 }
-const GOLDEN_HASH_SEED_42_TICK_240: u64 = 0x9b9c_5e91_4318_dc18;
+const GOLDEN_HASH_SEED_42_TICK_240: u64 = 0xf41a_2589_5372_1658;
 
 /// The same, for a fight: two AI armies of 40 meet on a small map, so the
 /// hash covers targeting, shooting and deaths.
@@ -93,7 +93,7 @@ fn golden_battle_hash_is_identical_on_every_platform() {
     assert!(dead > 10, "the armies should have fought by now; {dead} dead");
     assert_eq!(world.state_hash(), GOLDEN_BATTLE_HASH, "got {:#018x}", world.state_hash());
 }
-const GOLDEN_BATTLE_HASH: u64 = 0x1e23_701a_96e3_80e5;
+const GOLDEN_BATTLE_HASH: u64 = 0x38c0_d232_d2fb_76e5;
 
 /// The same, for a whole economy: two AIs with bases haul, refine, build and
 /// fight for three minutes.
@@ -114,7 +114,7 @@ fn golden_skirmish_hash_is_identical_on_every_platform() {
     assert_ne!(world.units().len(), start);
     assert_eq!(world.state_hash(), GOLDEN_SKIRMISH_HASH, "got {:#018x}", world.state_hash());
 }
-const GOLDEN_SKIRMISH_HASH: u64 = 0x721a_67a8_7f3d_d33b;
+const GOLDEN_SKIRMISH_HASH: u64 = 0x4a0c_05ce_3947_e4dc;
 
 #[test]
 fn armies_start_on_opposite_halves_and_stand_still() {
