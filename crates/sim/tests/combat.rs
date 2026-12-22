@@ -9,7 +9,8 @@ const CELLS: u32 = 32;
 
 /// A flat 64 m map. Player 0 spawns around x = 12.8 m, player 1 around x = 51.2 m, both at y = 32 m.
 fn world(units_per_player: u32) -> World {
-    let config = SimConfig { seed: 3, units_per_player, terrain_cells: CELLS, cell_size: Fixed::from_int(2) };
+    let config =
+        SimConfig { seed: 3, units_per_player, terrain_cells: CELLS, cell_size: Fixed::from_int(2), bases: false };
     let side = CELLS + 1;
     World::with_terrain(
         &config,
@@ -148,20 +149,20 @@ fn the_ai_waits_then_sends_its_idle_army_at_the_enemy() {
     let mut w = world(3);
     let ai = PushAi::new(1);
     while w.tick() < FIRST_PUSH_TICK {
-        assert_eq!(ai.think(&w), None, "tick {}", w.tick());
+        assert!(ai.think(&w).is_empty(), "tick {}", w.tick());
         w.step(&[]);
     }
-    let command = ai.think(&w).expect("pushes on time");
+    let command = ai.think(&w).pop().expect("pushes on time");
     let Order::AttackMove { units, target } = &command.order else { panic!("{command:?}") };
     assert_eq!(command.player, 1);
     assert_eq!(*units, units_of(&w, 1));
     assert!(target.x < Fixed::from_int(20), "aims at the western army: {target:?}");
     w.step(&[command]);
     for _ in 1..THINK_INTERVAL {
-        assert_eq!(ai.think(&w), None);
+        assert!(ai.think(&w).is_empty());
         w.step(&[]);
     }
-    assert_eq!(ai.think(&w), None, "nobody is idle on the next decision");
+    assert!(ai.think(&w).is_empty(), "nobody is idle on the next decision");
 }
 
 #[test]
@@ -169,7 +170,7 @@ fn a_battle_ends_with_one_army_standing() {
     let mut w = world(20);
     let (a, b) = (PushAi::new(0), PushAi::new(1));
     for _ in 0..6_000 {
-        let commands: Vec<Command> = [a.think(&w), b.think(&w)].into_iter().flatten().collect();
+        let commands: Vec<Command> = [a.think(&w), b.think(&w)].concat();
         w.step(&commands);
         if w.winner().is_some() {
             break;
