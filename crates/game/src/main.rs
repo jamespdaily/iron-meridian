@@ -2,8 +2,10 @@
 //!
 //! Usage:
 //!   iron-meridian [--seed N] [--units N] [--battle] [--no-ai] [--no-vsync] [--size WxH] [--debug-ui]
+//!                 [--volume 0-100]
 //!   iron-meridian --screenshot out.png [--ticks N] [--battle] [--debug-ui] [--seed N] [--units N] [--size WxH]
 //!                 [--camera X,Z,DISTANCE,YAW]
+//!   iron-meridian --film out.mp4 [--seconds S] [--camera-to X,Z,DISTANCE,YAW] [--ticks N] [--battle] [--seed N] [--units N] [--camera X,Z,DISTANCE,YAW]
 //!
 //! Controls: WASD / arrows / screen edges pan, Q/E or middle-drag rotate,
 //! mouse wheel zooms, left-click or drag selects (Shift adds), right-click
@@ -20,7 +22,9 @@
 //! A screenshot of a match queues production and shows your base; of a
 //! battle, it attack-moves your army at the enemy and frames both armies.
 //! `--camera` frames it by hand: a ground point in metres, how far back to
-//! stand, and the turn in degrees.
+//! stand, and the turn in degrees. `--film` plays the same scene for `--ticks`
+//! and then films what follows, with its sound in a .wav beside it, while the
+//! camera moves to `--camera-to`. It needs ffmpeg.
 //!
 //! Build with `--features profile` to stream timings to the Tracy profiler.
 
@@ -36,6 +40,13 @@ pub struct Options {
     pub size: (u32, u32),
     pub vsync: bool,
     pub screenshot: Option<PathBuf>,
+    /// Film the scene here instead of opening a window.
+    pub film: Option<PathBuf>,
+    pub seconds: f32,
+    /// Where a film's camera ends up.
+    pub camera_to: Option<Framing>,
+    /// 0 to 1.
+    pub volume: f32,
     pub ticks: u64,
     /// Where a screenshot looks from, instead of its usual framing.
     pub camera: Option<Framing>,
@@ -66,6 +77,10 @@ fn parse_args() -> Result<Options> {
         size: (1600, 900),
         vsync: true,
         screenshot: None,
+        film: None,
+        seconds: 6.0,
+        camera_to: None,
+        volume: 0.8,
         ticks: 100,
         camera: None,
         debug_ui: false,
@@ -83,6 +98,10 @@ fn parse_args() -> Result<Options> {
             "--debug-ui" => o.debug_ui = true,
             "--no-ai" => o.ai = false,
             "--screenshot" => o.screenshot = Some(value()?.into()),
+            "--film" => o.film = Some(value()?.into()),
+            "--seconds" => o.seconds = value()?.parse()?,
+            "--camera-to" => o.camera_to = Some(parse_framing(&value()?)?),
+            "--volume" => o.volume = value()?.parse::<f32>()?.clamp(0.0, 100.0) / 100.0,
             "--camera" => o.camera = Some(parse_framing(&value()?)?),
             "--ticks" => o.ticks = value()?.parse()?,
             "--size" => {
@@ -118,8 +137,11 @@ fn main() -> Result<()> {
     tracy_client::Client::start();
     profiling::register_thread!("main");
     let options = parse_args()?;
-    match options.screenshot.clone() {
-        Some(path) => app::screenshot(&options, &path),
-        None => app::run(options),
+    if let Some(path) = &options.screenshot {
+        app::screenshot(&options, path)
+    } else if let Some(path) = &options.film {
+        app::film(&options, path)
+    } else {
+        app::run(options)
     }
 }

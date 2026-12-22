@@ -228,6 +228,16 @@ MSAA rather than TAA: it needs no motion vectors and never smears small moving u
 
 Two passes join the list in 4a: ground marks first, only when there are new ones, and effects between the scene and bloom, only when there are particles.
 
+**4d, sound.** Every sound is made in code when the game starts (`crates/audio`), from noise, filters and struck-metal partials, for the same reasons as the models. There are no sound files. `kira` does the playing; the rules for what is heard are ours and are tested without a sound card.
+
+- **The ear** is the spot the camera looks at. Zooming out counts as walking away, and past 150 m a sound goes dull and echoes.
+- **Voices:** a battle makes hundreds of sounds a second. The loudest of each kind play, up to a set number, and what is left out makes the rest slightly louder.
+- **Hums** (engines, tracks, fires, machinery) have one voice a kind, however many sources: their powers are added and placed where most of the noise is.
+- **Cues** come from the same place as the effects, so a shell is heard when it lands. Tones for the player (orders, finished work, a base under attack) have no place on the map.
+- **Nothing overloads:** a compressor ducks the battlefield under its loudest moments and the output bends towards full scale instead of clipping.
+
+`--film out.mp4` renders a scripted scene with its sound, using ffmpeg. Music and unit voices are not in yet.
+
 ## 16. Open technical questions
 
 - Visibility buffer or thin G-buffer. Forward shading over a depth prepass holds for the 32 lights of 4c; many more call for clustering or deferred shading.

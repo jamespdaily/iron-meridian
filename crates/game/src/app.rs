@@ -1,14 +1,16 @@
 //! The window, the main loop and screenshot mode.
 
-use crate::Options;
+use crate::{Framing, Options};
 use anyhow::{Context, Result};
 use glam::{Vec2, Vec3};
+use im_audio::{Audio, Ear, Tape, Tone};
 use im_ecs::Entity;
 use im_game::camera::RtsCamera;
 use im_game::clock::{SimClock, TICK};
 use im_game::debug_ui::{DebugAction, DebugInfo, DebugPanel, HISTORY};
 use im_game::effects::Effects;
 use im_game::models;
+use im_game::notices::Notices;
 use im_game::pose::Poses;
 use im_game::scene::{TerrainView, building_floor, building_hit, draw_ghost, draw_structures, draw_units, ground_arc};
 use im_game::selection::{self, Selection};
@@ -19,6 +21,7 @@ use im_sim::{
     QUEUE_LIMIT, Refusal, Snapshot, UnitKind, World,
 };
 use std::collections::{HashSet, VecDeque};
+use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -101,6 +104,9 @@ struct Game {
     cur: Snapshot,
     poses: Poses,
     effects: Effects,
+    notices: Notices,
+    /// Sounds for the player to hear this frame.
+    tones: Vec<Tone>,
     /// What this frame draws besides the terrain.
     drawn: DrawList,
     /// The middle of each unit as drawn this frame, in the order of `cur.units`.
@@ -143,6 +149,8 @@ impl Game {
             cur,
             poses: Poses::default(),
             effects: Effects::default(),
+            notices: Notices::default(),
+            tones: Vec::new(),
             drawn: DrawList::default(),
             centres: Vec::new(),
             selection: Selection::default(),
@@ -187,18 +195,43 @@ impl Game {
             self.schedule.schedule(self.world.tick() + INPUT_DELAY_TICKS, command);
         }
         let due = self.schedule.take(self.world.tick());
+        let was_over = self.world.is_over();
         self.world.step(&due);
         std::mem::swap(&mut self.prev, &mut self.cur);
         self.world.snapshot(&mut self.cur);
         self.poses.advance(&self.prev, &self.cur, Vec2::splat(self.terrain.size() / 2.0));
         self.effects.advance(&self.prev, &self.cur, &self.poses, &self.terrain, TICK.as_secs_f32());
+        self.tones.extend(self.notices.of(&self.prev, &self.cur, LOCAL_PLAYER));
+        if self.world.is_over() && !was_over {
+            let won = self.world.winner() == Some(LOCAL_PLAYER);
+            self.tones.push(if won { Tone::Victory } else { Tone::Defeat });
+        }
         if !self.selection.is_empty() {
             let world = &self.world;
             self.selection.retain(|e| world.owner(e).is_some());
         }
     }
 
+    /// Plays what happened since the last call, `dt` seconds ago.
+    fn sound<B: im_audio::Backend>(&mut self, audio: &mut Audio<B>, dt: f32) {
+        let (focus, right) = (self.camera.target(), self.camera.right());
+        let ear = Ear { focus, right, distance: self.camera.distance };
+        let sources = if self.clock.paused { &[] } else { &self.effects.sources[..] };
+        audio.update(&ear, &self.effects.cues, sources, dt);
+        self.effects.cues.clear();
+        // Orders to several buildings at once are one order to the player.
+        self.tones.dedup();
+        for tone in self.tones.drain(..) {
+            audio.play(tone);
+        }
+    }
+
     fn issue(&mut self, order: Order) {
+        self.tones.push(match order {
+            Order::Build { .. } => Tone::Placed,
+            Order::Produce { .. } | Order::CancelProduction { .. } | Order::SetRally { .. } => Tone::Select,
+            Order::MoveTo { .. } | Order::Stop { .. } | Order::Attack { .. } | Order::AttackMove { .. } => Tone::Order,
+        });
         let command = Command { player: LOCAL_PLAYER, order };
         self.schedule.schedule(self.world.tick() + INPUT_DELAY_TICKS, command);
     }
@@ -276,6 +309,7 @@ impl Game {
     fn place_at(&mut self, at: Vec2, size: Vec2, keep: bool) {
         let Some(site) = self.site_at(at, size) else { return };
         if site.verdict.is_err() {
+            self.tones.push(Tone::Refused);
             return;
         }
         self.issue(Order::Build { kind: site.kind, at: site.centre });
@@ -522,6 +556,9 @@ impl Game {
         } else {
             self.selection.select(selection::in_rect(units, a, b), add);
         }
+        if !self.selection.is_empty() {
+            self.tones.push(Tone::Select);
+        }
     }
 
     fn control_group(&mut self, group: usize, assign: bool) {
@@ -532,6 +569,7 @@ impl Game {
         if !self.selection.recall_group(group) {
             return;
         }
+        self.tones.push(Tone::Select);
         let now = Instant::now();
         if let Some((last, at)) = self.last_recall
             && last == group
@@ -683,19 +721,87 @@ fn draw(
 /// battle the local army attack-moves at the enemy and both armies are framed.
 pub fn screenshot(options: &Options, path: &Path) -> Result<()> {
     let mut game = Game::new(options);
+    play_scene(&mut game, options);
+    render_screenshot(&mut game, options, path)
+}
+
+/// Plays `options.ticks` ticks of the scripted match or battle and points the camera.
+fn play_scene(game: &mut Game, options: &Options) {
     if options.sim.bases {
-        base_screenshot(&mut game, options.ticks);
+        base_screenshot(game, options.ticks);
     } else {
-        battle_screenshot(&mut game, options.ticks);
+        battle_screenshot(game, options.ticks);
     }
     if let Some(framing) = options.camera {
-        let camera = &mut game.camera;
-        camera.focus = framing.focus.into();
-        camera.distance = framing.distance;
-        camera.yaw = framing.yaw.to_radians();
-        camera.focus_height = game.terrain.height_at(camera.focus);
+        frame_by_hand(game, framing);
     }
-    render_screenshot(&mut game, options, path)
+}
+
+fn frame_by_hand(game: &mut Game, framing: Framing) {
+    let camera = &mut game.camera;
+    camera.focus = framing.focus.into();
+    camera.distance = framing.distance;
+    camera.yaw = framing.yaw.to_radians();
+    camera.focus_height = game.terrain.height_at(camera.focus);
+}
+
+/// Frames a second in a film.
+const FILM_RATE: u32 = 30;
+
+/// Plays the same scenes as `screenshot`, then films the next `options.seconds`
+/// with their sound, the camera moving from `--camera` to `--camera-to`.
+/// Writes `path` (.mp4) by way of ffmpeg, and the sound next to it as a .wav.
+pub fn film(options: &Options, path: &Path) -> Result<()> {
+    let mut game = Game::new(options);
+    play_scene(&mut game, options);
+    // The film shows the field, not the scripted player's clicks.
+    game.selection.clear();
+    game.tones.clear();
+    game.effects.cues.clear();
+    let from = Framing {
+        focus: game.camera.focus.to_array(),
+        distance: game.camera.distance,
+        yaw: game.camera.yaw.to_degrees(),
+    };
+    let to = options.camera_to.unwrap_or(from);
+    let (w, h) = options.size;
+    let mut renderer = Renderer::new(Target::Offscreen { size: (w, h) }, &game.terrain.mesh(), &models::all())?;
+    let mut audio: Audio<Tape> = Audio::to_tape(options.volume)?;
+    let mut heard = Vec::new();
+    let mut ffmpeg = std::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba"])
+        .args(["-s", &format!("{w}x{h}"), "-r", &FILM_RATE.to_string(), "-i", "-"])
+        .args(["-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .context("starting ffmpeg, which --film needs")?;
+    let mut pipe = ffmpeg.stdin.take().context("ffmpeg's input")?;
+    let frames = (options.seconds * FILM_RATE as f32) as u32;
+    let dt = Duration::from_secs(1) / FILM_RATE;
+    for i in 0..frames {
+        for _ in 0..game.clock.advance(dt) {
+            game.step();
+        }
+        let t = i as f32 / frames.max(2) as f32;
+        let t = t * t * (3.0 - 2.0 * t);
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        let focus = [mix(from.focus[0], to.focus[0]), mix(from.focus[1], to.focus[1])];
+        frame_by_hand(
+            &mut game,
+            Framing { focus, distance: mix(from.distance, to.distance), yaw: mix(from.yaw, to.yaw) },
+        );
+        game.sound(&mut audio, dt.as_secs_f32());
+        heard.extend(audio.read(dt.as_secs_f32()));
+        let view = game.view(w as f32 / h as f32);
+        renderer.render(&view, &mut game.drawn, None)?;
+        pipe.write_all(&renderer.read_pixels()?)?;
+    }
+    drop(pipe);
+    anyhow::ensure!(ffmpeg.wait()?.success(), "ffmpeg failed");
+    im_audio::write_wav(&path.with_extension("wav"), &heard)?;
+    log::info!("filmed {frames} frames to {}", path.display());
+    Ok(())
 }
 
 fn base_screenshot(game: &mut Game, ticks: u64) {
@@ -827,6 +933,8 @@ struct App {
 struct Running {
     // Fields drop in order: the renderer's surface must go before its window.
     renderer: Renderer,
+    /// None if there is no sound card: the game plays on in silence.
+    audio: Option<Audio>,
     egui_state: egui_winit::State,
     window: Window,
     keys: HashSet<KeyCode>,
@@ -863,6 +971,7 @@ impl App {
             &models::all(),
         )?;
         log::info!("rendering on {}", renderer.gpu_name());
+        let audio = Audio::open(self.options.volume).inspect_err(|e| log::warn!("{e:#}")).ok();
         let ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
             ctx,
@@ -874,6 +983,7 @@ impl App {
         );
         self.running = Some(Running {
             renderer,
+            audio,
             egui_state,
             window,
             keys: HashSet::new(),
@@ -910,6 +1020,14 @@ impl App {
             r.stats.tick_time += started.elapsed();
         }
         r.stats.ticks += ticks;
+
+        match &mut r.audio {
+            Some(audio) => game.sound(audio, dt.as_secs_f32()),
+            None => {
+                game.effects.cues.clear();
+                game.tones.clear();
+            }
+        }
 
         let size = r.window.inner_size();
         if size.width == 0 || size.height == 0 {
