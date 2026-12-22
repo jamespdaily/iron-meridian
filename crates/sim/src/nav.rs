@@ -80,6 +80,11 @@ impl NavGrid {
         self.blocked.is_empty()
     }
 
+    /// Marks a cell impassable, for a building's footprint.
+    pub(crate) fn block(&mut self, cell: u32) {
+        self.blocked[cell as usize] = true;
+    }
+
     pub fn is_blocked(&self, cell: u32) -> bool {
         self.blocked[cell as usize]
     }

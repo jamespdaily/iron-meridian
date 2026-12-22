@@ -3,12 +3,19 @@
 use glam::{Vec2, Vec3};
 use im_ecs::Entity;
 use im_render::{MeshData, UnitInstance, mesh};
-use im_sim::{Snapshot, Terrain};
+use im_sim::{BuildingView, Snapshot, Terrain};
 
 /// Placeholder army colours by owner (linear RGB): olive drab, oxide red.
 const OWNER_COLORS: [[f32; 3]; 2] = [[0.09, 0.11, 0.04], [0.3, 0.035, 0.02]];
 /// Selected units are drawn in pale brass until there is a proper selection decal.
 const SELECTED_COLOR: [f32; 3] = [0.75, 0.6, 0.25];
+/// Buildings are a lighter shade of their owner's colour, so they read apart from units.
+const BUILDING_TINT: f32 = 2.2;
+/// How much of a building's cube sits below the ground, so it reads as low and wide.
+const BUILDING_SINK: f32 = 0.35;
+/// Crude deposits: a dark slick of oil.
+const DEPOSIT_COLOR: [f32; 3] = [0.012, 0.01, 0.008];
+const DEPOSIT_SIZE: f32 = 3.0;
 
 /// The terrain as floats, for rendering and mouse picking.
 pub struct TerrainView {
@@ -99,6 +106,37 @@ pub fn interpolate(
     }
 }
 
+/// Appends buildings and crude deposits, which never move, after the units.
+pub fn push_structures(cur: &Snapshot, selected: impl Fn(Entity) -> bool, out: &mut Vec<UnitInstance>) {
+    for b in &cur.buildings {
+        let c = if selected(b.entity) {
+            SELECTED_COLOR
+        } else {
+            OWNER_COLORS[b.owner as usize % OWNER_COLORS.len()].map(|v| v * BUILDING_TINT)
+        };
+        let [x, y, z] = b.centre;
+        let centre = [x, y + b.size * (0.5 - BUILDING_SINK), z];
+        out.push(UnitInstance { centre, size: b.size, color: [c[0], c[1], c[2], 1.0] });
+    }
+    for d in &cur.deposits {
+        let [x, y, z] = d.position;
+        let c = DEPOSIT_COLOR;
+        out.push(UnitInstance {
+            centre: [x, y - DEPOSIT_SIZE * 0.35, z],
+            size: DEPOSIT_SIZE,
+            color: [c[0], c[1], c[2], 1.0],
+        });
+    }
+}
+
+/// The building whose footprint covers ground point `p` (x, z).
+pub fn building_at(snapshot: &Snapshot, p: Vec2) -> Option<&BuildingView> {
+    snapshot.buildings.iter().find(|b| {
+        let half = b.size / 2.0;
+        (p.x - b.centre[0]).abs() <= half && (p.y - b.centre[2]).abs() <= half
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,7 +148,13 @@ mod tests {
     }
 
     fn world() -> World {
-        World::new(&SimConfig { seed: 3, units_per_player: 5, terrain_cells: 32, cell_size: Fixed::from_int(2) })
+        World::new(&SimConfig {
+            seed: 3,
+            units_per_player: 5,
+            terrain_cells: 32,
+            cell_size: Fixed::from_int(2),
+            bases: false,
+        })
     }
 
     #[test]
@@ -159,12 +203,48 @@ mod tests {
                     entity: im_ecs::Entity::from_parts(i, 0),
                     position: [x, 0.0, 0.0],
                     size: 1.0,
+                    kind: im_sim::UnitKind::Rifleman,
                     owner: 0,
                     health: 1.0,
+                    cargo: 0,
                 })
                 .collect(),
-            shots: Vec::new(),
+            ..Snapshot::default()
         }
+    }
+
+    fn base() -> Snapshot {
+        let building = |i: u32, owner: u8, x: f32| BuildingView {
+            entity: im_ecs::Entity::from_parts(i, 0),
+            kind: im_sim::BuildingKind::Factory,
+            owner,
+            centre: [x, 2.0, 10.0],
+            size: 8.0,
+            queue: Vec::new(),
+            progress: 0.0,
+            rally: [x, 2.0, 20.0],
+            crude: 0,
+        };
+        Snapshot { buildings: vec![building(4, 0, 10.0), building(5, 1, 40.0)], ..Snapshot::default() }
+    }
+
+    #[test]
+    fn a_point_picks_the_building_whose_footprint_covers_it() {
+        let s = base();
+        assert_eq!(building_at(&s, Vec2::new(13.9, 6.1)).map(|b| b.owner), Some(0));
+        assert_eq!(building_at(&s, Vec2::new(40.0, 10.0)).map(|b| b.owner), Some(1));
+        assert_eq!(building_at(&s, Vec2::new(25.0, 10.0)), None);
+        assert_eq!(building_at(&s, Vec2::new(10.0, 14.5)), None);
+    }
+
+    #[test]
+    fn buildings_sit_partly_sunk_in_their_owner_shade() {
+        let mut out = Vec::new();
+        push_structures(&base(), |e| e.index() == 5, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].centre[1] < 2.0 + 8.0 / 2.0, "sunk into the ground");
+        assert_eq!(out[0].color[..3], OWNER_COLORS[0].map(|v| v * BUILDING_TINT));
+        assert_eq!(out[1].color[..3], SELECTED_COLOR);
     }
 
     #[test]

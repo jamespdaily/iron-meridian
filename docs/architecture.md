@@ -183,7 +183,13 @@ Phase 2 lands in three slices, each its own pull request:
 
 **Done when:** you can select your army, send it across the map around obstacles, and win or lose a fight against the AI.
 
-## 14. Open technical questions
+## 14. Phase 3: the core loop
+
+Phase 3 lands in three slices, each its own pull request: **economy and production (3a)**, **construction (3b)**, and **capture points, Command Points, supply from territory, a skirmish AI that builds, and destroying the HQ to win (3c)**. It builds the whole loop for the Diesel Bloc; the other factions' economies come in Phase 5.
+
+**3a, economy and production.** Units have a kind (rifleman, tank, truck) with a stats table in code until units come from data files. Buildings and deposits are entities without a position or mover, so they are never units: selection, separation and targeting skip them, and buildings can't be attacked until 3c. A building blocks its footprint in the nav grid when the map is made. Each building keeps a flow field to its dock and one to its rally point, and each deposit one to itself; these are built once and pinned, so trucks running back and forth never rebuild a path. A truck loops on its own: to the deposit it last used while it lasts (else the nearest it can reach), load for three seconds, then to the building that would finish refining the load soonest (the drive plus the crude already waiting there), unload, repeat. A player's move or stop takes a truck off the loop until it stops; then it goes back to work from where it stands. Refining is the bottleneck by design: one crude becomes one fuel, every half second at the HQ and every quarter second at a refinery. Production is paid for when queued and refunded when cancelled; a finished unit waits at full progress while its owner is at the supply cap, then attack-moves to the rally point. The AI keeps five trucks and two units queued at the factory, about three riflemen per tank, and pushes once eight fighters are idle. The match HUD (fuel, supply, the production panel) is drawn with egui as a placeholder until `crates/ui` exists. A golden hash of a three-minute AI-versus-AI economy guards determinism across platforms.
+
+## 15. Open technical questions
 
 - Visibility buffer or thin G-buffer (decided by prototyping in Phase 1–2).
 - Shader language once mesh shaders and ray tracing arrive: Slang or HLSL (Slang preferred).

@@ -1,5 +1,12 @@
 //! The simulated world and its tick.
 
+mod economy;
+
+pub use economy::{
+    Building, BuildingKind, CARGO, DEPOSIT_CRUDE, Deposit, Harvester, Job, LOAD_TICKS, QUEUE_LIMIT, REACH, START_FUEL,
+    START_TRUCKS, SUPPLY_CAP, UnitKind, UnitStats,
+};
+
 use crate::grid::CellIndex;
 use crate::nav::{FlowField, NavGrid, UNREACHABLE};
 use crate::{Command, Order, PlayerId, TICK_DT, Terrain};
@@ -16,12 +23,21 @@ pub struct SimConfig {
     pub units_per_player: u32,
     pub terrain_cells: u32,
     pub cell_size: Fixed,
+    /// Give each player a base (buildings, trucks, fuel) and put deposits on the map.
+    pub bases: bool,
 }
 
 impl Default for SimConfig {
     /// A 512 m map with two armies of 500: the Phase 2 test scene.
     fn default() -> Self {
-        SimConfig { seed: 1, units_per_player: 500, terrain_cells: 256, cell_size: Fixed::from_int(2) }
+        SimConfig { seed: 1, units_per_player: 500, terrain_cells: 256, cell_size: Fixed::from_int(2), bases: false }
+    }
+}
+
+impl SimConfig {
+    /// A match: a base and a small army each on a 512 m map.
+    pub fn skirmish() -> SimConfig {
+        SimConfig { units_per_player: 8, bases: true, ..SimConfig::default() }
     }
 }
 
@@ -79,12 +95,12 @@ pub struct Shot {
     pub to: FVec2,
 }
 
-/// Placeholder rifle-squad stats until units come from data files.
-pub const MAX_HEALTH: i32 = 100;
-pub const DAMAGE: i32 = 10;
-pub const WEAPON_RANGE: Fixed = Fixed::from_int(12);
+/// The rifleman's stats, which the starting armies are made of.
+pub const MAX_HEALTH: i32 = UnitKind::Rifleman.stats().health;
+pub const DAMAGE: i32 = UnitKind::Rifleman.stats().damage;
+pub const WEAPON_RANGE: Fixed = UnitKind::Rifleman.stats().range;
 /// Ticks between shots: one a second.
-pub const COOLDOWN: u16 = 20;
+pub const COOLDOWN: u16 = UnitKind::Rifleman.stats().cooldown;
 /// How far an attack-moving unit looks for enemies to fight.
 pub const ACQUIRE_RANGE: Fixed = Fixed::from_int(20);
 /// Cell size of the grid used to find nearby enemies.
@@ -96,8 +112,6 @@ const EDGE_MARGIN: Fixed = Fixed::from_int(4);
 const SPAWN_SPACING: Fixed = Fixed::from_ratio(5, 2);
 /// Gap between units in a move formation.
 const FORMATION_SPACING: Fixed = Fixed::from_int(2);
-/// Edge length of a unit's placeholder cube.
-const UNIT_SIZE: f32 = 1.2;
 /// Units closer than this push each other apart.
 const SEPARATION: Fixed = Fixed::from_ratio(7, 5);
 /// Fraction of an overlap each unit of a pair moves away per tick. Below one
@@ -127,6 +141,12 @@ pub struct World {
     movers: Storage<Mover>,
     owners: Storage<PlayerId>,
     soldiers: Storage<Soldier>,
+    kinds: Storage<UnitKind>,
+    harvesters: Storage<Harvester>,
+    /// Buildings have an owner but no position or mover: they are not units.
+    buildings: Storage<Building>,
+    deposits: Storage<Deposit>,
+    fuel: [i32; PLAYERS as usize],
     /// Shots fired on the last tick.
     shots: Vec<Shot>,
     scratch: Scratch,
@@ -175,43 +195,31 @@ impl World {
             movers: Storage::new(),
             owners: Storage::new(),
             soldiers: Storage::new(),
+            kinds: Storage::new(),
+            harvesters: Storage::new(),
+            buildings: Storage::new(),
+            deposits: Storage::new(),
+            fuel: [0; PLAYERS as usize],
             shots: Vec::new(),
             scratch,
         };
+        if config.bases {
+            world.place_bases();
+        }
         for player in 0..PLAYERS {
             // Armies face each other across the map: player 0 in the west, player 1 in the east.
             let x = if player == 0 { size * Fixed::from_ratio(1, 5) } else { size * Fixed::from_ratio(4, 5) };
             let centre = FVec2::new(x, size * Fixed::HALF);
             let count = config.units_per_player as usize;
             for slot in 0..count {
-                let e = world.entities.spawn();
                 let jitter =
                     FVec2::new(world.rng.range(-Fixed::HALF, Fixed::HALF), world.rng.range(-Fixed::HALF, Fixed::HALF));
                 let at =
                     world.walkable_spot(world.clamp_to_map(centre + grid_offset(slot, count, SPAWN_SPACING) + jitter));
-                let speed = world.rng.range(MIN_SPEED, MAX_SPEED);
-                // Staggered so a whole army doesn't fire in one volley.
-                let cooldown = world.rng.below(COOLDOWN as u32) as u16;
-                world.positions.insert(e, at);
-                world.movers.insert(
-                    e,
-                    Mover {
-                        target: at,
-                        speed,
-                        pace: speed,
-                        moving: false,
-                        attack_move: false,
-                        field: None,
-                        direct: false,
-                        closest: Fixed::ZERO,
-                        stalled: 0,
-                    },
-                );
-                world.owners.insert(e, player);
-                world.soldiers.insert(
-                    e,
-                    Soldier { health: MAX_HEALTH, cooldown, target: None, ordered: false, stance: Stance::Free },
-                );
+                // The test scene mixes speeds to exercise group pace; a match uses the unit's own.
+                let speed =
+                    if config.bases { UnitKind::Rifleman.stats().speed } else { world.rng.range(MIN_SPEED, MAX_SPEED) };
+                world.spawn_unit(player, UnitKind::Rifleman, at, speed);
             }
         }
         // Spawns moved off cliffs can land on top of each other; let them
@@ -241,9 +249,9 @@ impl World {
         self.fields.len()
     }
 
-    /// Live units in index order.
+    /// Live units in index order. Buildings and deposits are not units.
     pub fn units(&self) -> Vec<Entity> {
-        self.entities.iter().collect()
+        self.entities.iter().filter(|e| self.positions.contains(*e)).collect()
     }
 
     pub fn is_alive(&self, e: Entity) -> bool {
@@ -266,14 +274,40 @@ impl World {
         self.soldiers.get(e).copied()
     }
 
+    pub fn kind(&self, e: Entity) -> Option<UnitKind> {
+        self.kinds.get(e).copied()
+    }
+
+    pub fn harvester(&self, e: Entity) -> Option<Harvester> {
+        self.harvesters.get(e).copied()
+    }
+
+    pub fn building(&self, e: Entity) -> Option<&Building> {
+        self.buildings.get(e)
+    }
+
+    /// `player`'s buildings in index order.
+    pub fn buildings_of(&self, player: PlayerId) -> Vec<Entity> {
+        self.entities.iter().filter(|e| self.buildings.get(*e).is_some_and(|b| b.owner == player)).collect()
+    }
+
+    /// Deposits with crude left, in index order.
+    pub fn deposits(&self) -> Vec<(Entity, Deposit)> {
+        self.entities.iter().filter_map(|e| Some((e, *self.deposits.get(e)?))).collect()
+    }
+
+    pub fn fuel(&self, player: PlayerId) -> i32 {
+        self.fuel[player as usize]
+    }
+
     /// Shots fired on the last tick.
     pub fn shots(&self) -> &[Shot] {
         &self.shots
     }
 
-    /// Live units `player` owns.
+    /// Live units `player` owns, trucks included.
     pub fn army_size(&self, player: PlayerId) -> usize {
-        self.owners.iter().filter(|(_, o)| **o == player).count()
+        self.soldiers.iter().filter(|(e, _)| self.owners.get(*e) == Some(&player)).count()
     }
 
     /// The last player with an army, once every other army is gone.
@@ -291,6 +325,7 @@ impl World {
             self.apply(command);
         }
         self.fight();
+        self.run_economy();
         self.move_units();
         self.separate();
         self.tick += 1;
@@ -300,14 +335,23 @@ impl World {
         // Units that died after the order was issued, and units the player does
         // not own, are skipped: the first is normal under lockstep, the second
         // would be a cheat or a bug.
+        if self.apply_production(command.player, &command.order) {
+            return;
+        }
         let owned = |world: &World, units: &[Entity]| -> Vec<Entity> {
-            units.iter().copied().filter(|e| world.owners.get(*e) == Some(&command.player)).collect()
+            let mine = |e: &Entity| world.owners.get(*e) == Some(&command.player) && world.movers.contains(*e);
+            units.iter().copied().filter(mine).collect()
         };
         match &command.order {
-            Order::MoveTo { units, target } => self.order_move(&owned(self, units), *target, false),
-            Order::AttackMove { units, target } => self.order_move(&owned(self, units), *target, true),
+            Order::MoveTo { units, target } | Order::AttackMove { units, target } => {
+                let units = owned(self, units);
+                self.take_manual_control(&units);
+                self.order_move(&units, *target, matches!(command.order, Order::AttackMove { .. }));
+            }
             Order::Stop { units } => {
-                for e in owned(self, units) {
+                let units = owned(self, units);
+                self.take_manual_control(&units);
+                for e in units {
                     let here = self.positions.get(e).copied();
                     if let (Some(mover), Some(here)) = (self.movers.get_mut(e), here) {
                         *mover = Mover {
@@ -324,11 +368,13 @@ impl World {
                 self.drop_unused_fields();
             }
             Order::Attack { units, target } => {
-                let enemy = self.owners.get(*target).is_some_and(|o| *o != command.player);
+                let enemy =
+                    self.owners.get(*target).is_some_and(|o| *o != command.player) && self.soldiers.contains(*target);
                 if !enemy {
                     return;
                 }
-                for e in owned(self, units) {
+                let armed = |e: &Entity| self.kinds.get(*e).is_some_and(|k| k.armed());
+                for e in owned(self, units).into_iter().filter(armed).collect::<Vec<_>>() {
                     if let Some(mover) = self.movers.get_mut(e) {
                         *mover = Mover { moving: false, attack_move: false, field: None, direct: false, ..*mover };
                     }
@@ -337,6 +383,9 @@ impl World {
                     }
                 }
                 self.drop_unused_fields();
+            }
+            Order::Produce { .. } | Order::CancelProduction { .. } | Order::SetRally { .. } => {
+                unreachable!("handled by apply_production")
             }
         }
     }
@@ -400,6 +449,7 @@ impl World {
 
     fn drop_unused_fields(&mut self) {
         let mut used: Vec<FieldId> = self.movers.iter().filter_map(|(_, m)| m.field).collect();
+        used.extend(self.pinned_fields());
         used.sort_unstable();
         used.dedup();
         self.fields.retain(|id, _| used.binary_search(id).is_ok());
@@ -445,20 +495,25 @@ impl World {
     /// visited in never decides who wins a duel.
     fn fight(&mut self) {
         self.gather_units();
-        let World { entities, positions, owners, movers, soldiers, shots, scratch, .. } = self;
+        let World { entities, positions, owners, movers, soldiers, kinds, harvesters, shots, scratch, .. } = self;
         let Scratch { units, points, search, .. } = scratch;
         search.rebuild(points);
         shots.clear();
-        let mut hits: Vec<Entity> = Vec::new();
+        let mut hits: Vec<(Entity, i32)> = Vec::new();
         for (k, &e) in units.iter().enumerate() {
             let Some(s) = soldiers.get_mut(e) else { continue };
+            let stats = kinds.get(e).map_or(UnitKind::Rifleman, |k| *k).stats();
+            if stats.damage == 0 {
+                continue;
+            }
+            let range = stats.range;
             let pos = points[k];
             let me = owners.get(e).copied();
             let mover = movers.get(e).copied();
             let attack_move = mover.is_some_and(|m| m.moving && m.attack_move);
             let idle = mover.is_none_or(|m| !m.moving);
             // Idle units shoot what comes into range; attack-moving units look further.
-            let reach = if attack_move { ACQUIRE_RANGE } else { WEAPON_RANGE };
+            let reach = if attack_move { ACQUIRE_RANGE.max(range) } else { range };
             if let Some(t) = s.target {
                 let keep = match (positions.get(t), owners.get(t)) {
                     (Some(tp), Some(o)) if Some(*o) != me && entities.is_alive(t) => {
@@ -484,11 +539,11 @@ impl World {
             s.cooldown = s.cooldown.saturating_sub(1);
             s.stance = match s.target.and_then(|t| Some((t, *positions.get(t)?))) {
                 None => Stance::Free,
-                Some((t, tp)) if (tp - pos).length_squared() <= WEAPON_RANGE * WEAPON_RANGE => {
+                Some((t, tp)) if (tp - pos).length_squared() <= range * range => {
                     if s.cooldown == 0 {
-                        s.cooldown = COOLDOWN;
+                        s.cooldown = stats.cooldown;
                         shots.push(Shot { from: pos, to: tp });
-                        hits.push(t);
+                        hits.push((t, stats.damage));
                     }
                     Stance::Firing
                 }
@@ -499,9 +554,9 @@ impl World {
                 }
             };
         }
-        for t in hits {
+        for (t, damage) in hits {
             if let Some(s) = soldiers.get_mut(t) {
-                s.health -= DAMAGE;
+                s.health -= damage;
             }
         }
         let dead: Vec<Entity> =
@@ -512,6 +567,8 @@ impl World {
             movers.remove(*e);
             owners.remove(*e);
             soldiers.remove(*e);
+            kinds.remove(*e);
+            harvesters.remove(*e);
         }
         if !dead.is_empty() {
             self.drop_unused_fields();
@@ -665,6 +722,9 @@ impl World {
         // Fields are rebuilt from their orders, so their ids say all that matters.
         h.write_u32(self.next_field);
         h.write_u64(self.entities.len() as u64);
+        for fuel in self.fuel {
+            h.write_u32(fuel as u32);
+        }
         let write_entity = |h: &mut StateHasher, e: Option<Entity>| match e {
             Some(e) => {
                 h.write_u32(e.index());
@@ -705,6 +765,50 @@ impl World {
                     }
                 }
             }
+            if let Some(k) = self.kinds.get(e) {
+                h.write_u8(*k as u8);
+            }
+            if let Some(t) = self.harvesters.get(e) {
+                h.write_u32(t.cargo as u32);
+                write_entity(&mut h, t.last);
+                match t.job {
+                    Job::Manual => h.write_u8(0),
+                    Job::Seek => h.write_u8(1),
+                    Job::ToDeposit(d) => {
+                        h.write_u8(2);
+                        write_entity(&mut h, Some(d));
+                    }
+                    Job::Loading(d, ticks) => {
+                        h.write_u8(3);
+                        write_entity(&mut h, Some(d));
+                        h.write_u32(ticks as u32);
+                    }
+                    Job::ToDock(b) => {
+                        h.write_u8(4);
+                        write_entity(&mut h, Some(b));
+                    }
+                }
+            }
+            if let Some(b) = self.buildings.get(e) {
+                h.write_u8(b.kind as u8);
+                h.write_fvec2(b.centre);
+                h.write_fvec2(b.dock);
+                h.write_u32(b.dock_field);
+                h.write_fvec2(b.rally);
+                h.write_u32(b.rally_field);
+                h.write_u32(b.queue.len() as u32);
+                for k in &b.queue {
+                    h.write_u8(*k as u8);
+                }
+                h.write_u32(b.progress);
+                h.write_u32(b.crude as u32);
+                h.write_u32(b.refine_timer);
+            }
+            if let Some(d) = self.deposits.get(e) {
+                h.write_fvec2(d.at);
+                h.write_u32(d.crude as u32);
+                h.write_u32(d.field);
+            }
         }
         h.finish()
     }
@@ -713,20 +817,50 @@ impl World {
     pub fn snapshot(&self, out: &mut Snapshot) {
         out.tick = self.tick;
         out.units.clear();
-        let lift = |p: FVec2| [p.x.to_f32(), self.terrain.height_at(p).to_f32() + UNIT_SIZE / 2.0, p.y.to_f32()];
+        out.buildings.clear();
+        out.deposits.clear();
+        let ground = |p: FVec2| [p.x.to_f32(), self.terrain.height_at(p).to_f32(), p.y.to_f32()];
+        let lift = |p: FVec2, by: f32| {
+            let [x, y, z] = ground(p);
+            [x, y + by, z]
+        };
         for e in self.entities.iter() {
-            let Some(p) = self.positions.get(e) else { continue };
-            let health = self.soldiers.get(e).map_or(1.0, |s| s.health as f32 / MAX_HEALTH as f32);
-            out.units.push(UnitView {
-                entity: e,
-                position: lift(*p),
-                size: UNIT_SIZE,
-                owner: self.owners.get(e).copied().unwrap_or(0),
-                health,
-            });
+            if let Some(p) = self.positions.get(e) {
+                let kind = self.kinds.get(e).copied().unwrap_or(UnitKind::Rifleman);
+                let stats = kind.stats();
+                let health = self.soldiers.get(e).map_or(1.0, |s| s.health as f32 / stats.health as f32);
+                out.units.push(UnitView {
+                    entity: e,
+                    kind,
+                    position: lift(*p, stats.size.to_f32() / 2.0),
+                    size: stats.size.to_f32(),
+                    owner: self.owners.get(e).copied().unwrap_or(0),
+                    health,
+                    cargo: self.harvesters.get(e).map_or(0, |h| h.cargo),
+                });
+            } else if let Some(b) = self.buildings.get(e) {
+                let head = b.queue.first().map_or(1, |k| k.stats().build_ticks);
+                out.buildings.push(BuildingView {
+                    entity: e,
+                    kind: b.kind,
+                    owner: b.owner,
+                    centre: ground(b.centre),
+                    size: (self.terrain.cell_size() * Fixed::from_int(b.kind.footprint() as i32)).to_f32(),
+                    queue: b.queue.clone(),
+                    progress: b.progress as f32 / head as f32,
+                    rally: ground(b.rally),
+                    crude: b.crude,
+                });
+            } else if let Some(d) = self.deposits.get(e) {
+                out.deposits.push(DepositView { entity: e, position: ground(d.at), crude: d.crude });
+            }
         }
         out.shots.clear();
-        out.shots.extend(self.shots.iter().map(|s| (lift(s.from), lift(s.to))));
+        out.shots.extend(self.shots.iter().map(|s| (lift(s.from, 0.6), lift(s.to, 0.6))));
+        for p in 0..PLAYERS {
+            out.fuel[p as usize] = self.fuel[p as usize];
+            out.supply[p as usize] = self.supply_used(p);
+        }
     }
 }
 
@@ -756,18 +890,49 @@ pub struct UnitView {
     pub entity: Entity,
     /// Centre of the unit in world space: `x` east, `y` up, `z` south.
     pub position: [f32; 3],
+    pub kind: UnitKind,
     pub size: f32,
     pub owner: PlayerId,
     /// Remaining health, 0 to 1.
     pub health: f32,
+    /// Crude on board a truck.
+    pub cargo: i32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuildingView {
+    pub entity: Entity,
+    pub kind: BuildingKind,
+    pub owner: PlayerId,
+    /// Footprint centre on the ground.
+    pub centre: [f32; 3],
+    /// Footprint side, metres.
+    pub size: f32,
+    pub queue: Vec<UnitKind>,
+    /// How far along the first unit in the queue is, 0 to 1.
+    pub progress: f32,
+    pub rally: [f32; 3],
+    pub crude: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepositView {
+    pub entity: Entity,
+    pub position: [f32; 3],
+    pub crude: i32,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub tick: u64,
     pub units: Vec<UnitView>,
+    pub buildings: Vec<BuildingView>,
+    pub deposits: Vec<DepositView>,
     /// Shots fired this tick, muzzle to target, in world space.
     pub shots: Vec<([f32; 3], [f32; 3])>,
+    pub fuel: [i32; PLAYERS as usize],
+    /// Supply in use per player; the cap is [`SUPPLY_CAP`].
+    pub supply: [u32; PLAYERS as usize],
 }
 
 #[cfg(test)]

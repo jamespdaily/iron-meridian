@@ -7,7 +7,7 @@ use im_sim::ai::PushAi;
 use im_sim::{Command, CommandSchedule, Order, PlayerId, SimConfig, World};
 
 fn config(seed: u64) -> SimConfig {
-    SimConfig { seed, units_per_player: 150, terrain_cells: 64, cell_size: Fixed::from_int(2) }
+    SimConfig { seed, units_per_player: 150, terrain_cells: 64, cell_size: Fixed::from_int(2), bases: false }
 }
 
 fn units_of(world: &World, player: PlayerId) -> Vec<Entity> {
@@ -71,24 +71,50 @@ fn golden_hash_is_identical_on_every_platform() {
     let hashes = run(42, 240);
     assert_eq!(*hashes.last().unwrap(), GOLDEN_HASH_SEED_42_TICK_240, "got {:#018x}", hashes.last().unwrap());
 }
-const GOLDEN_HASH_SEED_42_TICK_240: u64 = 0x5467_cfbf_eb4c_8842;
+const GOLDEN_HASH_SEED_42_TICK_240: u64 = 0x4dd1_95f7_d89c_2f38;
 
 /// The same, for a fight: two AI armies of 40 meet on a small map, so the
 /// hash covers targeting, shooting and deaths.
 #[test]
 fn golden_battle_hash_is_identical_on_every_platform() {
-    let mut world =
-        World::new(&SimConfig { seed: 9, units_per_player: 40, terrain_cells: 48, cell_size: Fixed::from_int(2) });
+    let mut world = World::new(&SimConfig {
+        seed: 9,
+        units_per_player: 40,
+        terrain_cells: 48,
+        cell_size: Fixed::from_int(2),
+        bases: false,
+    });
     let ais = [PushAi::new(0), PushAi::new(1)];
     while world.tick() < 1_500 {
-        let commands: Vec<Command> = ais.iter().filter_map(|ai| ai.think(&world)).collect();
+        let commands: Vec<Command> = ais.iter().flat_map(|ai| ai.think(&world)).collect();
         world.step(&commands);
     }
     let dead = 80 - world.units().len();
     assert!(dead > 10, "the armies should have fought by now; {dead} dead");
     assert_eq!(world.state_hash(), GOLDEN_BATTLE_HASH, "got {:#018x}", world.state_hash());
 }
-const GOLDEN_BATTLE_HASH: u64 = 0xf0ff_a049_08f7_72c9;
+const GOLDEN_BATTLE_HASH: u64 = 0xcd5f_efdb_1be0_0de5;
+
+/// The same, for a whole economy: two AIs with bases haul, refine, build and
+/// fight for three minutes.
+#[test]
+fn golden_skirmish_hash_is_identical_on_every_platform() {
+    let config =
+        SimConfig { seed: 4, units_per_player: 6, terrain_cells: 96, cell_size: Fixed::from_int(2), bases: true };
+    let mut world = World::new(&config);
+    let start = world.units().len();
+    let ais = [PushAi::new(0), PushAi::new(1)];
+    let mut built = 0;
+    while world.tick() < 3 * 60 * 20 {
+        let commands: Vec<Command> = ais.iter().flat_map(|ai| ai.think(&world)).collect();
+        built += commands.iter().filter(|c| matches!(c.order, Order::Produce { .. })).count();
+        world.step(&commands);
+    }
+    assert!(built > 10, "both sides should have been buying; {built} bought");
+    assert_ne!(world.units().len(), start);
+    assert_eq!(world.state_hash(), GOLDEN_SKIRMISH_HASH, "got {:#018x}", world.state_hash());
+}
+const GOLDEN_SKIRMISH_HASH: u64 = 0xf4e7_2fbd_438b_2d14;
 
 #[test]
 fn armies_start_on_opposite_halves_and_stand_still() {

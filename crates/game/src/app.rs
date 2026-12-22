@@ -7,11 +7,14 @@ use im_ecs::Entity;
 use im_game::camera::RtsCamera;
 use im_game::clock::SimClock;
 use im_game::debug_ui::{DebugAction, DebugInfo, DebugPanel, HISTORY};
-use im_game::scene::{TerrainView, interpolate};
+use im_game::scene::{TerrainView, building_at, interpolate, push_structures};
 use im_game::selection::{self, Selection};
 use im_render::{Renderer, SceneView, Target, UiFrame, UnitInstance, egui};
 use im_sim::ai::PushAi;
-use im_sim::{Command, CommandSchedule, INPUT_DELAY_TICKS, Order, PlayerId, Snapshot, World};
+use im_sim::{
+    BuildingView, Command, CommandSchedule, INPUT_DELAY_TICKS, Order, PlayerId, QUEUE_LIMIT, SUPPLY_CAP, Snapshot,
+    UnitKind, World,
+};
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -40,6 +43,31 @@ const AI_PLAYER: PlayerId = 1;
 /// Health bar size in points, and how far above a unit's centre it floats, in metres.
 const HEALTH_BAR: egui::Vec2 = egui::vec2(14.0, 2.5);
 const HEALTH_BAR_LIFT: f32 = 1.4;
+/// Text colour of the placeholder HUD.
+const HUD_TEXT: egui::Color32 = egui::Color32::from_rgb(230, 205, 140);
+
+/// The key that queues `kind` at the selected building. Keys only need to be
+/// unique per building: the HQ builds trucks, the factory riflemen and tanks.
+fn production_key(kind: UnitKind) -> KeyCode {
+    match kind {
+        UnitKind::Rifleman => KeyCode::KeyR,
+        UnitKind::Tank | UnitKind::Truck => KeyCode::KeyT,
+    }
+}
+
+fn key_label(code: KeyCode) -> &'static str {
+    match code {
+        KeyCode::KeyR => "R",
+        KeyCode::KeyT => "T",
+        _ => "?",
+    }
+}
+
+/// What the HUD asks for this frame.
+enum HudAction {
+    Produce(Entity, UnitKind),
+    Cancel(Entity),
+}
 
 /// Everything about the running game that does not depend on the window.
 struct Game {
@@ -96,25 +124,28 @@ impl Game {
         game
     }
 
-    /// Over the local army, facing the map centre (and so the enemy).
+    /// Over the local HQ, or the army if there is none, facing the map centre
+    /// (and so the enemy).
     fn reset_camera(&mut self) {
         let size = self.terrain.size();
         self.camera = RtsCamera::new((Vec2::ZERO, Vec2::splat(size)));
-        let own = self.cur.units.iter().filter(|u| u.owner == LOCAL_PLAYER);
-        let (sum, n) = own.fold((Vec2::ZERO, 0.0), |(s, n), u| (s + Vec2::new(u.position[0], u.position[2]), n + 1.0));
-        if n > 0.0 {
-            let home = sum / n;
+        let hq = self.cur.buildings.iter().find(|b| b.owner == LOCAL_PLAYER && b.kind == im_sim::BuildingKind::Hq);
+        let (home, ahead) = match hq {
+            Some(hq) => (Some(Vec2::new(hq.centre[0], hq.centre[2])), 15.0),
+            None => (army_centre(&self.cur, |owner| owner == LOCAL_PLAYER), 40.0),
+        };
+        if let Some(home) = home {
             let to_centre = Vec2::splat(size / 2.0) - home;
             // forward() is (-sin yaw, -cos yaw).
             self.camera.yaw = (-to_centre.x).atan2(-to_centre.y);
-            self.camera.look_at(home + to_centre.normalize_or_zero() * 40.0);
+            self.camera.look_at(home + to_centre.normalize_or_zero() * ahead);
         }
     }
 
     fn step(&mut self) {
         profiling::scope!("sim tick");
         // The AI plays by the same rules as a person: its orders wait out the input delay.
-        if let Some(command) = self.ai.and_then(|ai| ai.think(&self.world)) {
+        for command in self.ai.map(|ai| ai.think(&self.world)).unwrap_or_default() {
             self.schedule.schedule(self.world.tick() + INPUT_DELAY_TICKS, command);
         }
         let due = self.schedule.take(self.world.tick());
@@ -156,16 +187,42 @@ impl Game {
         Some(im_core::FVec2::new(fixed_from_f32(hit.x), fixed_from_f32(hit.y)))
     }
 
-    /// Right click: attack the enemy under the cursor, or move to the ground there.
+    /// The first selected building, as last drawn.
+    fn selected_building(&self) -> Option<&BuildingView> {
+        self.cur.buildings.iter().find(|b| self.selection.contains(b.entity))
+    }
+
+    /// Queues `kind` at the selected building, if it makes that kind.
+    fn produce(&mut self, kind: UnitKind) {
+        let Some(b) = self.selected_building() else { return };
+        if b.kind.produces().contains(&kind) {
+            let building = b.entity;
+            self.issue(Order::Produce { building, kind });
+        }
+    }
+
+    /// Right click: a selected building's rally point goes there; selected
+    /// units attack the enemy under the cursor or move to the ground there.
     fn order_at(&mut self, at: Vec2, size: Vec2) {
         if self.selection.is_empty() {
             return;
         }
-        let units = self.selection.units().to_vec();
+        let ground = self.ground_at(at, size);
+        let buildings: Vec<Entity> =
+            self.cur.buildings.iter().map(|b| b.entity).filter(|e| self.selection.contains(*e)).collect();
+        if let Some(target) = ground {
+            for building in &buildings {
+                self.issue(Order::SetRally { building: *building, target });
+            }
+        }
+        let units: Vec<Entity> = self.selection.units().iter().copied().filter(|e| !buildings.contains(e)).collect();
+        if units.is_empty() {
+            return;
+        }
         let enemies = self.units_on_screen(size, |owner| owner != LOCAL_PLAYER);
         if let Some(target) = selection::nearest(enemies, at, PICK_RADIUS) {
             self.issue(Order::Attack { units, target });
-        } else if let Some(target) = self.ground_at(at, size) {
+        } else if let Some(target) = ground {
             self.issue(Order::MoveTo { units, target });
         }
     }
@@ -222,14 +279,93 @@ impl Game {
         }
     }
 
+    /// The placeholder HUD, in egui until the game's own UI crate exists:
+    /// fuel and supply along the top, and the selected building's production
+    /// below, with a line to its rally point.
+    fn draw_hud(&self, ctx: &egui::Context, size: Vec2) -> Vec<HudAction> {
+        let mut actions = Vec::new();
+        let player = LOCAL_PLAYER as usize;
+        let text = |s: String| egui::RichText::new(s).size(18.0).color(HUD_TEXT);
+        egui::Area::new(egui::Id::new("resources")).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 8.0)).show(
+            ctx,
+            |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(text(format!("Fuel {}", self.cur.fuel[player])));
+                        ui.add_space(24.0);
+                        ui.label(text(format!("Supply {} / {SUPPLY_CAP}", self.cur.supply[player])));
+                    });
+                });
+            },
+        );
+        let Some(b) = self.selected_building() else { return actions };
+        let ppp = ctx.pixels_per_point();
+        if let (Some(from), Some(to)) = (
+            self.camera.project(Vec3::from(b.centre), size),
+            self.camera.project(Vec3::from(b.rally) + Vec3::Y * 0.3, size),
+        ) {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let (from, to) = (egui::pos2(from.x / ppp, from.y / ppp), egui::pos2(to.x / ppp, to.y / ppp));
+            painter.line_segment([from, to], egui::Stroke::new(1.5, HUD_TEXT.gamma_multiply(0.6)));
+            painter.circle_stroke(to, 6.0, egui::Stroke::new(2.0, HUD_TEXT));
+        }
+        egui::Area::new(egui::Id::new("production")).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -16.0)).show(
+            ctx,
+            |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(320.0);
+                    ui.label(text(b.kind.name().to_string()));
+                    if b.kind.refine_ticks().is_some() {
+                        ui.label(format!("Crude waiting to refine: {}", b.crude));
+                    }
+                    ui.horizontal(|ui| {
+                        for &kind in b.kind.produces() {
+                            let stats = kind.stats();
+                            let label =
+                                format!("{} [{}]\n{} fuel", kind.name(), key_label(production_key(kind)), stats.cost);
+                            let can = self.cur.fuel[player] >= stats.cost && b.queue.len() < QUEUE_LIMIT;
+                            let button = ui.add_enabled(can, egui::Button::new(label).min_size(egui::vec2(96.0, 40.0)));
+                            if button.clicked() {
+                                actions.push(HudAction::Produce(b.entity, kind));
+                            }
+                        }
+                    });
+                    if let Some(first) = b.queue.first() {
+                        ui.add(egui::ProgressBar::new(b.progress.clamp(0.0, 1.0)).text(first.name()));
+                        let rest: Vec<&str> = b.queue[1..].iter().map(|k| k.name()).collect();
+                        if !rest.is_empty() {
+                            ui.label(format!("Then: {}", rest.join(", ")));
+                        }
+                        let cancel = ui.button("Cancel last [Backspace]");
+                        if cancel.clicked() {
+                            actions.push(HudAction::Cancel(b.entity));
+                        }
+                    }
+                    if !b.kind.produces().is_empty() {
+                        ui.label("Right-click the ground to set the rally point");
+                    }
+                });
+            },
+        );
+        actions
+    }
+
     /// Selects by a click at `a` or a box from `a` to `b`.
     fn select_at(&mut self, a: Vec2, b: Vec2, size: Vec2, add: bool) {
         let units = self.own_units_on_screen(size);
         if a.distance(b) < DRAG_THRESHOLD {
+            let building = || {
+                let p = self.ground_at(b, size)?;
+                let at = Vec2::new(p.x.to_f32(), p.y.to_f32());
+                building_at(&self.cur, at).filter(|b| b.owner == LOCAL_PLAYER).map(|b| b.entity)
+            };
             match selection::nearest(units, b, PICK_RADIUS) {
                 Some(e) => self.selection.select([e], add),
-                None if !add => self.selection.clear(),
-                None => {}
+                None => match building() {
+                    Some(e) => self.selection.select([e], false),
+                    None if !add => self.selection.clear(),
+                    None => {}
+                },
             }
         } else {
             self.selection.select(selection::in_rect(units, a, b), add);
@@ -270,6 +406,7 @@ impl Game {
         self.camera.focus_height = self.terrain.height_at(self.camera.focus);
         let selection = &self.selection;
         interpolate(&self.prev, &self.cur, self.clock.alpha(), |e| selection.contains(e), &mut self.instances);
+        push_structures(&self.cur, |e| selection.contains(e), &mut self.instances);
         SceneView {
             view_proj: self.camera.view_proj(aspect),
             camera_position: self.camera.eye(),
@@ -298,9 +435,11 @@ impl Game {
             resolution: (width, height),
         };
         let mut actions = Vec::new();
+        let mut hud = Vec::new();
         let output = ctx.run_ui(input, |root| {
             actions = self.panel.show(root.ctx(), &info, &self.clock, &self.camera);
             self.draw_overlay(root.ctx(), Vec2::new(width as f32, height as f32));
+            hud = self.draw_hud(root.ctx(), Vec2::new(width as f32, height as f32));
             if let Some((a, b)) = self.drag
                 && a.distance(b) >= DRAG_THRESHOLD
             {
@@ -314,6 +453,12 @@ impl Game {
                     });
             }
         });
+        for action in hud {
+            match action {
+                HudAction::Produce(building, kind) => self.issue(Order::Produce { building, kind }),
+                HudAction::Cancel(building) => self.issue(Order::CancelProduction { building }),
+            }
+        }
         for action in actions {
             match action {
                 DebugAction::TogglePause => self.clock.paused = !self.clock.paused,
@@ -362,16 +507,56 @@ fn draw(
 
 /// Runs `options.ticks` ticks, renders one frame offscreen and writes it as a PNG.
 ///
-/// So that selection and movement show, the local army is selected and sent
-/// toward the map centre before the first tick.
+/// In a match the factory and HQ are given work and the factory is left
+/// selected, so the HUD shows, and the camera looks over the base. In a
+/// battle the local army attack-moves at the enemy and both armies are framed.
 pub fn screenshot(options: &Options, path: &Path) -> Result<()> {
     let mut game = Game::new(options);
+    if options.sim.bases {
+        base_screenshot(&mut game, options.ticks);
+    } else {
+        battle_screenshot(&mut game, options.ticks);
+    }
+    render_screenshot(&mut game, options, path)
+}
+
+fn base_screenshot(game: &mut Game, ticks: u64) {
+    let own = |kind| {
+        game.cur.buildings.iter().find(|b| b.owner == LOCAL_PLAYER && b.kind == kind).map(|b| (b.entity, b.centre))
+    };
+    let (Some((factory, base)), Some((hq, hq_at))) =
+        (own(im_sim::BuildingKind::Factory), own(im_sim::BuildingKind::Hq))
+    else {
+        return;
+    };
+    game.issue(Order::Produce { building: hq, kind: UnitKind::Truck });
+    for kind in [UnitKind::Rifleman, UnitKind::Tank, UnitKind::Rifleman] {
+        game.issue(Order::Produce { building: factory, kind });
+    }
+    game.selection.select([factory], false);
+    for tick in 0..ticks {
+        // A late order, so the shot catches a unit part-built.
+        if tick + 100 == ticks {
+            game.issue(Order::Produce { building: factory, kind: UnitKind::Tank });
+        }
+        game.step();
+    }
+    // Over the base from behind, looking out past the HQ at the deposits.
+    let hq_at = Vec2::new(hq_at[0], hq_at[2]);
+    let toward = Vec2::new(game.terrain.size() / 2.0, hq_at.y) - hq_at;
+    game.camera.yaw = (-toward.x).atan2(-toward.y);
+    game.camera.look_at((hq_at + Vec2::new(base[0], base[2])) / 2.0 + toward.normalize_or_zero() * 14.0);
+    game.camera.distance = 95.0;
+    game.camera.focus_height = game.terrain.height_at(game.camera.focus);
+}
+
+fn battle_screenshot(game: &mut Game, ticks: u64) {
     let own: Vec<Entity> = game.cur.units.iter().filter(|u| u.owner == LOCAL_PLAYER).map(|u| u.entity).collect();
     game.selection.select(own.iter().copied(), false);
     let enemy = army_centre(&game.cur, |owner| owner != LOCAL_PLAYER).unwrap_or(Vec2::splat(game.terrain.size() / 2.0));
     let target = im_core::FVec2::new(fixed_from_f32(enemy.x), fixed_from_f32(enemy.y));
     game.issue(Order::AttackMove { units: own, target });
-    for _ in 0..options.ticks {
+    for _ in 0..ticks {
         game.step();
     }
     // Frame both armies: between their centres, pulled back by how far apart they are.
@@ -385,6 +570,9 @@ pub fn screenshot(options: &Options, path: &Path) -> Result<()> {
     game.camera.look_at(focus);
     game.camera.distance = (apart * 1.1).clamp(90.0, 330.0);
     game.camera.focus_height = game.terrain.height_at(game.camera.focus);
+}
+
+fn render_screenshot(game: &mut Game, options: &Options, path: &Path) -> Result<()> {
     let view = game.view(options.size.0 as f32 / options.size.1 as f32);
     let mut renderer = Renderer::new(Target::Offscreen { size: options.size }, &game.terrain.mesh())?;
     log::info!("rendering on {}", renderer.gpu_name());
@@ -405,7 +593,7 @@ pub fn screenshot(options: &Options, path: &Path) -> Result<()> {
     let mut deltas = std::mem::take(&mut first.textures_delta);
     deltas.append(std::mem::take(&mut output.textures_delta));
     output.textures_delta = deltas;
-    draw(&mut renderer, &game, &view, &ctx, output)?;
+    draw(&mut renderer, game, &view, &ctx, output)?;
     let pixels = renderer.read_pixels()?;
     let errors = renderer.validation_errors();
     write_png(path, options.size, &pixels)?;
@@ -515,7 +703,9 @@ impl App {
         r.last_frame = now;
 
         let ctx = r.egui_state.egui_ctx().clone();
-        if !ctx.egui_wants_keyboard_input() {
+        // Only typing into a text field takes the keyboard from the game; a
+        // clicked HUD button keeps egui's focus but must not block hotkeys.
+        if !ctx.text_edit_focused() {
             game.camera.pan(pan_input(r), dt.as_secs_f32());
             let turn = key(r, KeyCode::KeyE) - key(r, KeyCode::KeyQ);
             game.camera.rotate(turn * ROTATE_RATE * dt.as_secs_f32());
@@ -582,6 +772,17 @@ impl App {
         self.error = Some(error);
         event_loop.exit();
     }
+}
+
+/// Whether a UI panel covers the cursor, judged from the panels' last layout
+/// rather than from egui's hover state: a click that lands before the next
+/// frame would otherwise fall through to the map.
+fn over_ui(ctx: &egui::Context, cursor: Option<PhysicalPosition<f64>>) -> bool {
+    let Some(c) = cursor else { return false };
+    let ppp = ctx.pixels_per_point();
+    // The root UI spans the screen on the background layer; panels sit above it.
+    let layer = ctx.layer_id_at(egui::pos2(c.x as f32 / ppp, c.y as f32 / ppp));
+    layer.is_some_and(|l| l.order != egui::Order::Background)
 }
 
 /// Mean ground position of the units whose owner passes `whose`.
@@ -653,8 +854,10 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(r) = self.running.as_mut() else { return };
-        // egui sees every event first; what it uses does not reach the game.
-        let consumed = r.egui_state.on_window_event(&r.window, &event).consumed;
+        // egui sees every event first. Whether the game also acts on it is
+        // decided below from what is under the pointer and whether a text
+        // field has focus, not from egui's verdict, which lags a frame.
+        let _ = r.egui_state.on_window_event(&r.window, &event);
         let ctx = r.egui_state.egui_ctx().clone();
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
@@ -670,7 +873,7 @@ impl ApplicationHandler for App {
                     r.keys.remove(&code);
                     return;
                 }
-                if consumed || ctx.egui_wants_keyboard_input() {
+                if ctx.text_edit_focused() {
                     return;
                 }
                 r.keys.insert(code);
@@ -679,6 +882,17 @@ impl ApplicationHandler for App {
                     KeyCode::Escape => event_loop.exit(),
                     KeyCode::KeyF if !event.repeat && !self.game.selection.is_empty() => self.game.attack_armed = true,
                     KeyCode::F1 if !event.repeat => self.game.panel.open = !self.game.panel.open,
+                    KeyCode::KeyR | KeyCode::KeyT if !event.repeat => {
+                        let kinds = self.game.selected_building().map(|b| b.kind.produces()).unwrap_or_default();
+                        if let Some(kind) = kinds.iter().copied().find(|k| production_key(*k) == code) {
+                            self.game.produce(kind);
+                        }
+                    }
+                    KeyCode::Backspace if !event.repeat => {
+                        if let Some(building) = self.game.selected_building().map(|b| b.entity) {
+                            self.game.issue(Order::CancelProduction { building });
+                        }
+                    }
                     KeyCode::KeyX if !event.repeat && !self.game.selection.is_empty() => {
                         let units = self.game.selection.units().to_vec();
                         self.game.issue(Order::Stop { units });
@@ -703,7 +917,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::ModifiersChanged(m) => r.modifiers = m.state(),
             WindowEvent::CursorLeft { .. } => r.cursor = None,
-            WindowEvent::MouseWheel { delta, .. } if !consumed && !ctx.egui_wants_pointer_input() => {
+            WindowEvent::MouseWheel { delta, .. } if !over_ui(&ctx, r.cursor) => {
                 let steps = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
@@ -720,7 +934,8 @@ impl ApplicationHandler for App {
                         self.game.select_at(a, b, size, r.modifiers.shift_key());
                     }
                 }
-                _ if consumed || ctx.egui_wants_pointer_input() => {}
+                // egui's own hover state lags a frame, so route by what is under the pointer.
+                _ if over_ui(&ctx, r.cursor) => {}
                 (MouseButton::Middle, ElementState::Pressed) => r.rotating_from = r.cursor.map(|c| c.x),
                 (MouseButton::Left, ElementState::Pressed) if self.game.attack_armed => {
                     if let Some((at, size)) = self.cursor() {

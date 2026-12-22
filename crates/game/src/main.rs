@@ -1,17 +1,23 @@
 //! Iron Meridian.
 //!
 //! Usage:
-//!   iron-meridian [--seed N] [--units N] [--no-ai] [--no-vsync] [--size WxH] [--debug-ui]
-//!   iron-meridian --screenshot out.png [--ticks N] [--debug-ui] [--seed N] [--units N] [--size WxH]
+//!   iron-meridian [--seed N] [--units N] [--battle] [--no-ai] [--no-vsync] [--size WxH] [--debug-ui]
+//!   iron-meridian --screenshot out.png [--ticks N] [--battle] [--debug-ui] [--seed N] [--units N] [--size WxH]
 //!
 //! Controls: WASD / arrows / screen edges pan, Q/E or middle-drag rotate,
 //! mouse wheel zooms, left-click or drag selects (Shift adds), right-click
 //! moves the selection or attacks the enemy under the cursor, F then
 //! left-click attack-moves, X stops, Ctrl+0–9 sets a control group and 0–9
 //! recalls it (twice to centre on it), F1 toggles the debug panel, Esc quits.
-//! `--units` is the size of each army. The computer plays the red army and
-//! attacks after 30 seconds unless `--no-ai` is given. A screenshot sends
-//! your army to attack-move at the enemy, then frames both armies.
+//! Click a building to select it: R and T queue units there, Backspace
+//! cancels the last one, and right-click sets where new units gather.
+//!
+//! A match gives each side a base, three trucks and a few riflemen; `--units`
+//! sets the riflemen. `--battle` instead starts the Phase 2 test scene: two
+//! armies of 500 and no bases. The computer plays red, building from the
+//! start and attacking after 30 seconds, unless `--no-ai` is given.
+//! A screenshot of a match queues production and shows your base; of a
+//! battle, it attack-moves your army at the enemy and frames both armies.
 //!
 //! Build with `--features profile` to stream timings to the Tracy profiler.
 
@@ -36,7 +42,7 @@ pub struct Options {
 
 fn parse_args() -> Result<Options> {
     let mut o = Options {
-        sim: SimConfig::default(),
+        sim: SimConfig::skirmish(),
         size: (1600, 900),
         vsync: true,
         screenshot: None,
@@ -44,12 +50,14 @@ fn parse_args() -> Result<Options> {
         debug_ui: false,
         ai: true,
     };
+    let mut units = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "--seed" => o.sim.seed = value()?.parse()?,
-            "--units" => o.sim.units_per_player = value()?.parse()?,
+            "--units" => units = Some(value()?.parse()?),
+            "--battle" => o.sim = SimConfig { seed: o.sim.seed, ..SimConfig::default() },
             "--no-vsync" => o.vsync = false,
             "--debug-ui" => o.debug_ui = true,
             "--no-ai" => o.ai = false,
@@ -74,6 +82,9 @@ fn parse_args() -> Result<Options> {
             }
             other => bail!("unknown argument {other:?} (try --help)"),
         }
+    }
+    if let Some(units) = units {
+        o.sim.units_per_player = units;
     }
     o.sim.cell_size = Fixed::from_int(2);
     Ok(o)

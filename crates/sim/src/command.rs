@@ -1,5 +1,6 @@
 //! Orders. Player input, AI and the network all produce the same commands.
 
+use crate::UnitKind;
 use im_core::FVec2;
 use im_ecs::Entity;
 use std::collections::BTreeMap;
@@ -25,6 +26,12 @@ pub enum Order {
     Attack { units: Vec<Entity>, target: Entity },
     /// Move like `MoveTo`, but fight any enemy met on the way, then carry on.
     AttackMove { units: Vec<Entity>, target: FVec2 },
+    /// Queue a unit at a building, paying for it now.
+    Produce { building: Entity, kind: UnitKind },
+    /// Take the last unit off a building's queue, refunding it.
+    CancelProduction { building: Entity },
+    /// Send a building's new units to `target`.
+    SetRally { building: Entity, target: FVec2 },
 }
 
 /// Commands waiting for the tick they are due on, in issue order.

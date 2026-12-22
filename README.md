@@ -14,11 +14,12 @@ Shaders compile from WGSL during the build, so no shader SDK is needed. For Vulk
 in debug builds, install the [Vulkan SDK](https://vulkan.lunarg.com/) (it provides the layer).
 
 ```sh
-cargo run --release                 # play (vsync on)
+cargo run --release                 # play a match against the computer (vsync on)
+cargo run --release -- --battle     # the Phase 2 test scene: two armies of 500, no bases
 cargo run --release -- --no-vsync   # uncapped frame rate
 cargo run --release -- --screenshot out.png --ticks 200   # headless render to PNG
 cargo run --release -- --debug-ui   # start with the debug panel open
-cargo run --release -- --no-ai      # the red army stays put
+cargo run --release -- --no-ai      # the red side does nothing
 cargo run --release --features profile   # stream timings to Tracy
 cargo run --release -- --help
 ```
@@ -32,10 +33,16 @@ cargo run --release -- --help
 | Right-click | Move the selection to that spot, in formation (ignoring enemies); on an enemy unit, attack it |
 | F, then left-click | Attack-move: walk there, fighting anything met on the way (right-click or Esc cancels) |
 | X | Stop the selection |
+| Click a building | Select it; its production panel opens at the bottom |
+| R / T (building selected) | Queue a unit: Rifleman or Tank at the factory, Truck at the HQ |
+| Backspace (building selected) | Cancel the last unit queued, refunding it |
+| Right-click (building selected) | Set where its new units gather |
 | Ctrl+0–9 | Make the selection a control group |
 | 0–9 | Recall a control group; press twice to centre the camera on it |
 | F1 | Debug panel: frame-time graph, pause / step / speed, state hash, camera, GPU |
 | Esc | Cancel attack-move, else quit |
+
+**A match:** each side starts with a headquarters, a refinery, a factory, three trucks, eight riflemen and 300 fuel. Trucks haul crude from the dark deposits to the nearest refining building on their own; refining turns crude into fuel at a fixed rate, so more trucks need more refineries. Fuel buys units. The red side spends its fuel and attacks once it has gathered eight fighters. A side loses when every one of its units is dead (buildings can't be destroyed yet).
 
 The title bar shows frame rate, frame time, simulation tick time, unit count and GPU.
 Environment: `IM_VALIDATION=1` / `0` forces Vulkan validation on or off; `RUST_LOG=debug` for more logging.
